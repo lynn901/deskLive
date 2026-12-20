@@ -1,21 +1,23 @@
 import AppKit
 import Foundation
+import WebKit
 import DeskLiveCore
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private let windowController = DesktopWindowController()
-    private let obstacleDetector = DesktopObstacleDetector(pollIntervalSeconds: 2.0)
+    private let schemeHandler = LocalAssetSchemeHandler()
+    private lazy var windowController = DesktopWindowController(schemeHandler: schemeHandler)
+    private lazy var statusBarController = StatusBarController(schemeHandler: schemeHandler)
+    private let obstacleDetector = DesktopObstacleDetector(pollIntervalSeconds: 1.2)
     private let envManager = LocationWeatherEnvManager()
-    private let statusBarController = StatusBarController()
+
+    private var settings: DesktopSettingsPayload = DesktopSettingsStore.load()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
 
         wireCallbacks()
         statusBarController.setup()
-        syncMenuBarInitialState()
-
         windowController.start()
         obstacleDetector.start()
         envManager.start()
@@ -24,123 +26,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         obstacleDetector.stop()
         envManager.stop()
+        statusBarController.shutdown()
         windowController.shutdown()
     }
 
+    // MARK: - Wiring
+
     private func wireCallbacks() {
-        // 1. DesktopObstacleDetector -> DesktopWindowController + StatusBarController
+        // 1. DesktopObstacleDetector -> wallpaper WebViews + menu bar popover WebView
         obstacleDetector.ownWindowNumbersProvider = { [weak self] in
-            self?.windowController.ownWindowNumbers ?? []
+            guard let self else { return [] }
+            return self.windowController.ownWindowNumbers.union(self.statusBarController.ownWindowNumbers)
         }
 
         obstacleDetector.onObstaclesUpdated = { [weak self] screenKey, payload in
             guard let self else { return }
             self.windowController.sendObstacles(payload, forScreenKey: screenKey)
-            self.statusBarController.updateState { state in
-                state.hasAccessibilityPermission = payload.hasAccessibilityPermission
-                state.obstacleCount = payload.obstacles.count
+            if self.obstacleDetector.primaryScreenKey == nil || screenKey == self.obstacleDetector.primaryScreenKey {
+                self.statusBarController.send(.desktopObstacles(payload))
             }
         }
 
-        // 2. LocationWeatherEnvManager -> DesktopWindowController + StatusBarController
+        // 2. LocationWeatherEnvManager -> all surfaces (wallpaper + menubar popover)
         envManager.onEnvUpdated = { [weak self] payload in
             guard let self else { return }
-            self.windowController.broadcast(.desktopEnv(payload))
-            let temp = Int(payload.weather.temperatureC.rounded())
-            let weatherCat = payload.envVars[DeskLiveEnvKeys.weather] ?? ""
-            self.statusBarController.updateState { state in
-                state.locationSummary = "\(payload.locationName) · \(temp)°C (\(weatherCat))"
-                state.writeEnvFiles = payload.syncStatus.writeEnvFiles
-                state.syncLaunchctl = payload.syncStatus.syncLaunchctl
+            if self.settings.autoTerrainPreset,
+               let rawTerrain = payload.envVars[DeskLiveEnvKeys.terrainPreset],
+               let recommended = DeskLiveTerrainPreset(rawValue: rawTerrain),
+               self.settings.terrainPreset != recommended {
+                self.settings.terrainPreset = recommended
+                DesktopSettingsStore.save(self.settings)
+                self.broadcastToAllSurfaces(.desktopSettings(self.settings))
             }
+            self.broadcastToAllSurfaces(.desktopEnv(payload))
         }
 
         // 3. DesktopWindowController Web -> Host messages
-        windowController.onWebMessage = { [weak self] message in
-            self?.handleWebMessage(message)
-        }
-
-        windowController.onModeChanged = { [weak self] payload in
-            self?.statusBarController.updateState { state in
-                state.mode = payload.mode
-                state.avoidanceEnabled = payload.avoidanceEnabled
-                state.debugOverlay = payload.debugOverlay
-            }
+        windowController.onWebMessage = { [weak self] message, webView, screenKey in
+            self?.handleWebMessage(message, from: webView, fallbackSurface: .wallpaper, screenKey: screenKey)
         }
 
         windowController.onScreensChanged = { [weak self] in
             self?.obstacleDetector.scanNow(forceEmit: true)
         }
 
-        // 4. StatusBarController actions
-        statusBarController.onToggleMode = { [weak self] in
-            self?.windowController.toggleMode()
+        // 4. StatusBarController (NSPopover WebView + minimal right-click fallback menu)
+        statusBarController.onWebMessage = { [weak self] message, webView in
+            self?.handleWebMessage(message, from: webView, fallbackSurface: .menubar, screenKey: nil)
         }
 
-        statusBarController.onToggleAvoidance = { [weak self] in
-            guard let self else { return }
-            let next = !self.windowController.avoidanceEnabled
-            self.windowController.updateAvoidance(enabled: next)
-            if next {
-                self.obstacleDetector.scanNow(forceEmit: true)
-            }
+        statusBarController.onPopoverWillShow = { [weak self] webView in
+            self?.pushInitialState(to: webView, surface: .menubar, screenKey: nil)
         }
 
-        statusBarController.onToggleDebugOverlay = { [weak self] in
-            guard let self else { return }
-            self.windowController.updateAvoidance(debugOverlay: !self.windowController.debugOverlay)
-        }
-
-        statusBarController.onRescanDesktop = { [weak self] in
-            self?.obstacleDetector.scanNow(forceEmit: true)
-        }
-
-        statusBarController.onRefreshLocationEnv = { [weak self] in
-            self?.envManager.refresh(clearManualOverride: true)
-        }
-
-        statusBarController.onToggleWriteEnvFiles = { [weak self] in
-            guard let self else { return }
-            self.envManager.updateSyncSettings(writeEnvFiles: !self.envManager.writeEnvFiles)
-            self.statusBarController.updateState { $0.writeEnvFiles = self.envManager.writeEnvFiles }
-        }
-
-        statusBarController.onToggleSyncLaunchctl = { [weak self] in
-            guard let self else { return }
-            self.envManager.updateSyncSettings(syncLaunchctl: !self.envManager.syncLaunchctl)
-            self.statusBarController.updateState { $0.syncLaunchctl = self.envManager.syncLaunchctl }
-        }
-
-        statusBarController.onClearLaunchctlEnv = { [weak self] in
-            guard let self else { return }
-            self.envManager.clearLaunchctlEnvironment()
-            self.statusBarController.updateState { $0.syncLaunchctl = false }
-        }
-
-        statusBarController.onCopyShellExports = { [weak self] in
-            guard let self else { return }
-            let script = self.envManager.formattedShellExportsForClipboard()
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(script, forType: .string)
-        }
-
-        statusBarController.onOpenEnvDirectory = { [weak self] in
-            guard let self else { return }
-            let dirURL = URL(fileURLWithPath: self.envManager.envDirectoryPath, isDirectory: true)
-            try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
-            NSWorkspace.shared.open(dirURL)
-        }
-
-        statusBarController.onOpenAccessibilitySettings = {
-            DesktopObstacleDetector.openAccessibilitySettings(promptSystemDialog: true)
-        }
-
-        statusBarController.onOpenLocationSettings = {
-            LocationWeatherEnvManager.openLocationSettings()
-        }
-
-        statusBarController.onReloadScene = { [weak self] in
-            self?.windowController.reloadAllWebViews()
+        statusBarController.onRefreshLocation = { [weak self] in
+            self?.envManager.refresh(clearManualOverride: false)
         }
 
         statusBarController.onQuit = {
@@ -148,63 +88,93 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func syncMenuBarInitialState() {
-        statusBarController.updateState { state in
-            state.mode = windowController.mode
-            state.avoidanceEnabled = windowController.avoidanceEnabled
-            state.debugOverlay = windowController.debugOverlay
-            state.hasAccessibilityPermission = obstacleDetector.hasAccessibilityPermission
-            state.writeEnvFiles = envManager.writeEnvFiles
-            state.syncLaunchctl = envManager.syncLaunchctl
-            state.envDirectoryPath = envManager.envDirectoryPath
+    // MARK: - Broadcasting & Initial Sync
+
+    private func broadcastToAllSurfaces(_ message: HostToWebMessage) {
+        windowController.broadcast(message)
+        statusBarController.send(message)
+    }
+
+    private func send(_ message: HostToWebMessage, to webView: WKWebView) {
+        windowController.send(message, to: webView)
+    }
+
+    private func pushInitialState(
+        to webView: WKWebView,
+        surface: DeskLiveSurface,
+        screenKey: String?
+    ) {
+        // 1. Always push current clamped settings
+        send(.desktopSettings(settings), to: webView)
+
+        // 2. Push latest desktop obstacles for the matching screen (or primary screen for menubar)
+        let obstaclePayload: DesktopObstaclesPayload?
+        if surface == .wallpaper, let screenKey, let matched = obstacleDetector.lastPayloadsByScreenKey[screenKey] {
+            obstaclePayload = matched
+        } else {
+            obstaclePayload = obstacleDetector.primaryScreenPayload
+        }
+
+        if let obstaclePayload {
+            send(.desktopObstacles(obstaclePayload), to: webView)
+        } else {
+            obstacleDetector.scanNow(forceEmit: true)
+        }
+
+        // 3. Push latest location/weather/env payload, or trigger refresh only if not already in flight
+        if let envPayload = envManager.latestPayload {
+            send(.desktopEnv(envPayload), to: webView)
+        } else {
+            envManager.refreshIfNeeded()
         }
     }
 
-    private func handleWebMessage(_ message: WebToHostMessage) {
+    // MARK: - Unified Web -> Host Router (Bridge Contract v2)
+
+    private func handleWebMessage(
+        _ message: WebToHostMessage,
+        from webView: WKWebView,
+        fallbackSurface: DeskLiveSurface,
+        screenKey: String?
+    ) {
         switch message {
-        case .ready:
-            windowController.pushModeToAllWebViews()
-            if obstacleDetector.lastPayloadsByScreenKey.isEmpty {
-                obstacleDetector.scanNow(forceEmit: true)
-            } else {
-                for (screenKey, payload) in obstacleDetector.lastPayloadsByScreenKey {
-                    windowController.sendObstacles(payload, forScreenKey: screenKey)
-                }
+        case .ready(let request):
+            let surface = request.surface ?? fallbackSurface
+            pushInitialState(to: webView, surface: surface, screenKey: screenKey)
+
+        case .updateSettings(let patch):
+            let wasAvoidanceEnabled = settings.avoidanceEnabled
+            var nextSettings = settings.merging(patch)
+
+            if nextSettings.autoTerrainPreset,
+               patch.autoTerrainPreset == true,
+               let rawTerrain = envManager.latestPayload?.envVars[DeskLiveEnvKeys.terrainPreset],
+               let recommended = DeskLiveTerrainPreset(rawValue: rawTerrain) {
+                nextSettings.terrainPreset = recommended
             }
-            if let envPayload = envManager.latestPayload {
-                windowController.broadcast(.desktopEnv(envPayload))
-            } else {
-                envManager.refreshIfNeeded()
+
+            settings = nextSettings.clamped()
+            DesktopSettingsStore.save(settings)
+            broadcastToAllSurfaces(.desktopSettings(settings))
+
+            if !wasAvoidanceEnabled && settings.avoidanceEnabled {
+                obstacleDetector.scanNow(forceEmit: true)
             }
 
         case .requestRefreshLocation:
-            envManager.refresh(clearManualOverride: true)
+            envManager.refresh(clearManualOverride: false)
 
         case .selectLocation(let request):
             envManager.selectManualLocation(request)
 
+        case .resetAutoLocation:
+            envManager.resetAutoLocation()
+
         case .updateEnvSync(let request):
             envManager.updateSyncSettings(
                 writeEnvFiles: request.writeEnvFiles,
-                syncLaunchctl: request.syncLaunchctl,
-                applyTerrainPreset: request.applyTerrainPreset
+                syncLaunchctl: request.syncLaunchctl
             )
-            statusBarController.updateState { state in
-                state.writeEnvFiles = envManager.writeEnvFiles
-                state.syncLaunchctl = envManager.syncLaunchctl
-            }
-
-        case .updateAvoidance(let request):
-            windowController.updateAvoidance(
-                enabled: request.enabled,
-                debugOverlay: request.debugOverlay
-            )
-            if request.enabled == true {
-                obstacleDetector.scanNow(forceEmit: true)
-            }
-
-        case .setMode(let mode):
-            windowController.setMode(mode)
 
         case .openPermissionSettings(let kind):
             switch kind {
@@ -213,6 +183,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case .location:
                 LocationWeatherEnvManager.openLocationSettings()
             }
+
+        case .openEnvFolder:
+            let dirURL = URL(fileURLWithPath: envManager.envDirectoryPath, isDirectory: true)
+            try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+            NSWorkspace.shared.open(dirURL)
+
+        case .quitApp:
+            NSApp.terminate(nil)
         }
     }
 }

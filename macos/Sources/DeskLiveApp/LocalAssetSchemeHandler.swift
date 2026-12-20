@@ -133,6 +133,7 @@ public final class LocalAssetSchemeHandler: NSObject, WKURLSchemeHandler {
         if !stoppedTaskIDs.contains(taskID) {
             task.didFinish()
         }
+        stoppedTaskIDs.remove(taskID)
     }
 
     private static func missingWebBundleFallbackHTML() -> String {

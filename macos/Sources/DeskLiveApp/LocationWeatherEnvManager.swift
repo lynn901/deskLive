@@ -3,9 +3,9 @@ import CoreLocation
 import Foundation
 import DeskLiveCore
 
-/// Resolves location (CoreLocation -> IP geolocation -> manual city), fetches Open-Meteo weather & elevation,
-/// generates all 17 `DESKLIVE_*` environment variables, writes `~/.config/desklive/env.sh` & `env.json`,
-/// and optionally syncs/clears macOS GUI session variables via `launchctl`.
+/// Resolves location (fast CoreLocation -> IP geolocation fallback -> deferred smooth GPS upgrade -> manual city),
+/// fetches Open-Meteo weather & elevation, generates all 17 `DESKLIVE_*` environment variables,
+/// writes `~/.config/desklive/env.sh` & `env.json`, and optionally syncs/clears macOS GUI session variables via `launchctl`.
 @MainActor
 final class LocationWeatherEnvManager: NSObject, CLLocationManagerDelegate {
     struct ResolvedLocation: Sendable {
@@ -19,8 +19,12 @@ final class LocationWeatherEnvManager: NSObject, CLLocationManagerDelegate {
     private enum DefaultsKeys {
         static let writeEnvFiles = "desklive.env.writeFiles"
         static let syncLaunchctl = "desklive.env.syncLaunchctl"
-        static let applyTerrainPreset = "desklive.env.applyTerrainPreset"
     }
+
+    /// Decisive timeouts so first launch resolves weather and writes `~/.config/desklive/env.sh` within 2–4 seconds.
+    private static let gpsAuthorizedTimeoutSeconds: TimeInterval = 3.0
+    private static let gpsNotDeterminedTimeoutSeconds: TimeInterval = 1.5
+    private static let nominatimTimeoutSeconds: TimeInterval = 1.5
 
     private let locationManager = CLLocationManager()
     private let geocoder = CLGeocoder()
@@ -35,10 +39,10 @@ final class LocationWeatherEnvManager: NSObject, CLLocationManagerDelegate {
     private var isRefreshing: Bool = false
     private var refreshGeneration: UInt64 = 0
     private var manualLocation: ResolvedLocation?
+    private var awaitingDeferredGPSUpgrade: Bool = false
 
     private(set) var writeEnvFiles: Bool
     private(set) var syncLaunchctl: Bool
-    private(set) var applyTerrainPreset: Bool
     private(set) var latestPayload: DesktopEnvPayload?
 
     var envFilePath: String {
@@ -64,15 +68,10 @@ final class LocationWeatherEnvManager: NSObject, CLLocationManagerDelegate {
             self.writeEnvFiles = true
         }
         self.syncLaunchctl = defaults.bool(forKey: DefaultsKeys.syncLaunchctl)
-        if defaults.object(forKey: DefaultsKeys.applyTerrainPreset) != nil {
-            self.applyTerrainPreset = defaults.bool(forKey: DefaultsKeys.applyTerrainPreset)
-        } else {
-            self.applyTerrainPreset = true
-        }
 
         let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 8
-        config.timeoutIntervalForResource = 12
+        config.timeoutIntervalForRequest = 6
+        config.timeoutIntervalForResource = 10
         self.urlSession = URLSession(configuration: config)
 
         super.init()
@@ -83,6 +82,7 @@ final class LocationWeatherEnvManager: NSObject, CLLocationManagerDelegate {
     deinit {
         refreshTimer?.invalidate()
         activeRefreshTask?.cancel()
+        locationTimeoutTask?.cancel()
     }
 
     func start() {
@@ -101,7 +101,9 @@ final class LocationWeatherEnvManager: NSObject, CLLocationManagerDelegate {
         refreshGeneration &+= 1
         activeRefreshTask?.cancel()
         activeRefreshTask = nil
+        finishLocationRequest(with: nil)
         isRefreshing = false
+        awaitingDeferredGPSUpgrade = false
     }
 
     /// Triggers an initial refresh only when no payload exists yet and no refresh is already in flight.
@@ -117,6 +119,7 @@ final class LocationWeatherEnvManager: NSObject, CLLocationManagerDelegate {
         refreshGeneration &+= 1
         let generation = refreshGeneration
         activeRefreshTask?.cancel()
+        finishLocationRequest(with: nil)
         isRefreshing = true
         activeRefreshTask = Task { @MainActor [weak self] in
             defer {
@@ -125,11 +128,12 @@ final class LocationWeatherEnvManager: NSObject, CLLocationManagerDelegate {
                     self.activeRefreshTask = nil
                 }
             }
-            await self?.performFullRefresh()
+            await self?.performFullRefresh(generation: generation)
         }
     }
 
     func selectManualLocation(_ request: SelectLocationRequest) {
+        awaitingDeferredGPSUpgrade = false
         manualLocation = ResolvedLocation(
             name: request.name,
             regionLabel: request.regionLabel,
@@ -140,10 +144,14 @@ final class LocationWeatherEnvManager: NSObject, CLLocationManagerDelegate {
         refresh(clearManualOverride: false)
     }
 
+    func resetAutoLocation() {
+        manualLocation = nil
+        refresh(clearManualOverride: true)
+    }
+
     func updateSyncSettings(
         writeEnvFiles: Bool? = nil,
-        syncLaunchctl: Bool? = nil,
-        applyTerrainPreset: Bool? = nil
+        syncLaunchctl: Bool? = nil
     ) {
         let wasSyncingLaunchctl = self.syncLaunchctl
 
@@ -154,10 +162,6 @@ final class LocationWeatherEnvManager: NSObject, CLLocationManagerDelegate {
         if let syncLaunchctl {
             self.syncLaunchctl = syncLaunchctl
             defaults.set(syncLaunchctl, forKey: DefaultsKeys.syncLaunchctl)
-        }
-        if let applyTerrainPreset {
-            self.applyTerrainPreset = applyTerrainPreset
-            defaults.set(applyTerrainPreset, forKey: DefaultsKeys.applyTerrainPreset)
         }
 
         let turnedOffLaunchctl = wasSyncingLaunchctl && !self.syncLaunchctl
@@ -175,47 +179,6 @@ final class LocationWeatherEnvManager: NSObject, CLLocationManagerDelegate {
         }
     }
 
-    /// Explicitly clears all 17 `DESKLIVE_*` variables from `launchctl` and disables launchctl auto-sync.
-    func clearLaunchctlEnvironment() {
-        syncLaunchctl = false
-        defaults.set(false, forKey: DefaultsKeys.syncLaunchctl)
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            let errorMsg = await Self.unsetLaunchctlVariables(keys: DeskLiveEnvKeys.allKeys)
-            if let existing = self.latestPayload {
-                let updatedStatus = EnvSyncStatus(
-                    writeEnvFiles: self.writeEnvFiles,
-                    syncLaunchctl: false,
-                    envFilePath: self.envFilePath,
-                    lastSyncedAt: existing.syncStatus.lastSyncedAt,
-                    error: errorMsg
-                )
-                let updated = DesktopEnvPayload(
-                    locationName: existing.locationName,
-                    regionLabel: existing.regionLabel,
-                    latitude: existing.latitude,
-                    longitude: existing.longitude,
-                    elevationM: existing.elevationM,
-                    utcOffsetSeconds: existing.utcOffsetSeconds,
-                    timezone: existing.timezone,
-                    source: existing.source,
-                    weather: existing.weather,
-                    envVars: existing.envVars,
-                    syncStatus: updatedStatus
-                )
-                self.latestPayload = updated
-                self.onEnvUpdated?(updated)
-            }
-        }
-    }
-
-    func formattedShellExportsForClipboard() -> String {
-        if let vars = latestPayload?.envVars, !vars.isEmpty {
-            return EnvFileSerializer.formatEnvShellScript(envVars: vars)
-        }
-        return "source \(EnvFileSerializer.shellQuotePOSIX(envFilePath))"
-    }
-
     static func openLocationSettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices") {
             NSWorkspace.shared.open(url)
@@ -224,82 +187,175 @@ final class LocationWeatherEnvManager: NSObject, CLLocationManagerDelegate {
 
     // MARK: - Refresh Pipeline
 
-    private func performFullRefresh() async {
+    private func performFullRefresh(generation: UInt64) async {
         do {
-            let location: ResolvedLocation
             if let manual = manualLocation {
-                location = manual
-            } else {
-                location = try await resolveAutomaticLocation()
+                awaitingDeferredGPSUpgrade = false
+                try await fetchWeatherAndPublish(for: manual, generation: generation)
+                return
             }
 
-            guard !Task.isCancelled else { return }
+            // 1. Try fast CoreLocation first (capped to 1.5s when notDetermined, 3.0s when authorized)
+            if let clLocation = await requestCoreLocationWithFastTimeout() {
+                guard !Task.isCancelled, refreshGeneration == generation else { return }
+                awaitingDeferredGPSUpgrade = false
+                try await resolveGPSLocationAndPublish(clLocation, generation: generation)
+                return
+            }
 
-            let forecast = try await fetchOpenMeteo(latitude: location.latitude, longitude: location.longitude)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, refreshGeneration == generation else { return }
 
-            let observedAt = Date()
-            let envVars = EnvironmentEngine.buildEnvVariables(
-                locationName: location.name,
-                regionLabel: location.regionLabel,
-                latitude: location.latitude,
-                longitude: location.longitude,
-                elevationM: forecast.elevationM,
-                utcOffsetSeconds: forecast.utcOffsetSeconds,
-                timezone: forecast.timezone,
-                weather: forecast.weather,
-                observedAt: observedAt
+            // 2. Immediate IP geolocation fallback so env.sh & weather appear within 2–4s;
+            //    keep listening for a deferred GPS upgrade if user grants permission later.
+            awaitingDeferredGPSUpgrade = true
+            let ipGeo = try await fetchRawIPGeolocation()
+            guard !Task.isCancelled, refreshGeneration == generation else { return }
+
+            // Fetch Open-Meteo and optional Chinese reverse-geocoding in parallel so Nominatim never blocks env.sh.
+            async let forecastTask = fetchOpenMeteo(latitude: ipGeo.latitude, longitude: ipGeo.longitude)
+            async let localizedPlaceTask = reverseGeocodeNominatim(
+                latitude: ipGeo.latitude,
+                longitude: ipGeo.longitude,
+                timeoutSeconds: Self.nominatimTimeoutSeconds
             )
 
-            let basePayload = DesktopEnvPayload(
-                locationName: location.name,
-                regionLabel: location.regionLabel,
-                latitude: location.latitude,
-                longitude: location.longitude,
-                elevationM: forecast.elevationM,
-                utcOffsetSeconds: forecast.utcOffsetSeconds,
-                timezone: forecast.timezone,
-                source: location.source,
-                weather: forecast.weather,
-                envVars: envVars,
+            let forecast = try await forecastTask
+            let localizedPlace = await localizedPlaceTask
+            guard !Task.isCancelled, refreshGeneration == generation else { return }
+
+            let location = ResolvedLocation(
+                name: localizedPlace?.name
+                    ?? ipGeo.city
+                    ?? ipGeo.region
+                    ?? formatCoordinateName(lat: ipGeo.latitude, lon: ipGeo.longitude),
+                regionLabel: localizedPlace?.region ?? ipGeo.country,
+                latitude: ipGeo.latitude,
+                longitude: ipGeo.longitude,
+                source: .ip
+            )
+
+            await publish(location: location, forecast: forecast, generation: generation)
+        } catch {
+            guard !Task.isCancelled, refreshGeneration == generation else { return }
+            publishErrorPreservingExistingPayload(error)
+        }
+    }
+
+    private func triggerDeferredGPSUpgrade(with clLocation: CLLocation) {
+        guard manualLocation == nil else { return }
+        guard latestPayload?.source != .gps else { return }
+
+        awaitingDeferredGPSUpgrade = false
+        refreshGeneration &+= 1
+        let generation = refreshGeneration
+        activeRefreshTask?.cancel()
+        isRefreshing = true
+        activeRefreshTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.refreshGeneration == generation {
+                    self.isRefreshing = false
+                    self.activeRefreshTask = nil
+                }
+            }
+            do {
+                try await self?.resolveGPSLocationAndPublish(clLocation, generation: generation)
+            } catch {
+                guard let self, !Task.isCancelled, self.refreshGeneration == generation else { return }
+                self.publishErrorPreservingExistingPayload(error)
+            }
+        }
+    }
+
+    private func resolveGPSLocationAndPublish(_ clLocation: CLLocation, generation: UInt64) async throws {
+        let lat = clLocation.coordinate.latitude
+        let lon = clLocation.coordinate.longitude
+
+        async let forecastTask = fetchOpenMeteo(latitude: lat, longitude: lon)
+        async let placeTask = reverseGeocode(location: clLocation)
+
+        let forecast = try await forecastTask
+        let place = await placeTask
+        guard !Task.isCancelled, refreshGeneration == generation else { return }
+
+        let location = ResolvedLocation(
+            name: place?.name ?? formatCoordinateName(lat: lat, lon: lon),
+            regionLabel: place?.region,
+            latitude: lat,
+            longitude: lon,
+            source: .gps
+        )
+        await publish(location: location, forecast: forecast, generation: generation)
+    }
+
+    private func fetchWeatherAndPublish(for location: ResolvedLocation, generation: UInt64) async throws {
+        let forecast = try await fetchOpenMeteo(latitude: location.latitude, longitude: location.longitude)
+        guard !Task.isCancelled, refreshGeneration == generation else { return }
+        await publish(location: location, forecast: forecast, generation: generation)
+    }
+
+    private func publish(location: ResolvedLocation, forecast: ForecastResult, generation: UInt64) async {
+        let observedAt = Date()
+        let envVars = EnvironmentEngine.buildEnvVariables(
+            locationName: location.name,
+            regionLabel: location.regionLabel,
+            latitude: location.latitude,
+            longitude: location.longitude,
+            elevationM: forecast.elevationM,
+            utcOffsetSeconds: forecast.utcOffsetSeconds,
+            timezone: forecast.timezone,
+            weather: forecast.weather,
+            observedAt: observedAt
+        )
+
+        let basePayload = DesktopEnvPayload(
+            locationName: location.name,
+            regionLabel: location.regionLabel,
+            latitude: location.latitude,
+            longitude: location.longitude,
+            elevationM: forecast.elevationM,
+            utcOffsetSeconds: forecast.utcOffsetSeconds,
+            timezone: forecast.timezone,
+            source: location.source,
+            weather: forecast.weather,
+            envVars: envVars,
+            syncStatus: EnvSyncStatus(
+                writeEnvFiles: writeEnvFiles,
+                syncLaunchctl: syncLaunchctl,
+                envFilePath: envFilePath,
+                lastSyncedAt: nil,
+                error: nil
+            )
+        )
+
+        let syncedPayload = await applySyncAndRebuildPayload(basePayload)
+        guard !Task.isCancelled, refreshGeneration == generation else { return }
+        latestPayload = syncedPayload
+        onEnvUpdated?(syncedPayload)
+    }
+
+    private func publishErrorPreservingExistingPayload(_ error: Error) {
+        if let existing = latestPayload {
+            let updated = DesktopEnvPayload(
+                locationName: existing.locationName,
+                regionLabel: existing.regionLabel,
+                latitude: existing.latitude,
+                longitude: existing.longitude,
+                elevationM: existing.elevationM,
+                utcOffsetSeconds: existing.utcOffsetSeconds,
+                timezone: existing.timezone,
+                source: existing.source,
+                weather: existing.weather,
+                envVars: existing.envVars,
                 syncStatus: EnvSyncStatus(
                     writeEnvFiles: writeEnvFiles,
                     syncLaunchctl: syncLaunchctl,
                     envFilePath: envFilePath,
-                    lastSyncedAt: nil,
-                    error: nil
+                    lastSyncedAt: existing.syncStatus.lastSyncedAt,
+                    error: error.localizedDescription
                 )
             )
-
-            let syncedPayload = await applySyncAndRebuildPayload(basePayload)
-            guard !Task.isCancelled else { return }
-            latestPayload = syncedPayload
-            onEnvUpdated?(syncedPayload)
-        } catch {
-            // Preserve previous payload if available, updating only syncStatus.error
-            if let existing = latestPayload {
-                let updated = DesktopEnvPayload(
-                    locationName: existing.locationName,
-                    regionLabel: existing.regionLabel,
-                    latitude: existing.latitude,
-                    longitude: existing.longitude,
-                    elevationM: existing.elevationM,
-                    utcOffsetSeconds: existing.utcOffsetSeconds,
-                    timezone: existing.timezone,
-                    source: existing.source,
-                    weather: existing.weather,
-                    envVars: existing.envVars,
-                    syncStatus: EnvSyncStatus(
-                        writeEnvFiles: writeEnvFiles,
-                        syncLaunchctl: syncLaunchctl,
-                        envFilePath: envFilePath,
-                        lastSyncedAt: existing.syncStatus.lastSyncedAt,
-                        error: error.localizedDescription
-                    )
-                )
-                latestPayload = updated
-                onEnvUpdated?(updated)
-            }
+            latestPayload = updated
+            onEnvUpdated?(updated)
         }
     }
 
@@ -374,30 +430,18 @@ final class LocationWeatherEnvManager: NSObject, CLLocationManagerDelegate {
 
     // MARK: - CoreLocation + IP Geolocation
 
-    private func resolveAutomaticLocation() async throws -> ResolvedLocation {
-        if let clLocation = await requestCoreLocation(timeoutSeconds: 5.5) {
-            let lat = clLocation.coordinate.latitude
-            let lon = clLocation.coordinate.longitude
-            let place = await reverseGeocode(location: clLocation)
-            return ResolvedLocation(
-                name: place?.name ?? formatCoordinateName(lat: lat, lon: lon),
-                regionLabel: place?.region,
-                latitude: lat,
-                longitude: lon,
-                source: .gps
-            )
-        }
-
-        return try await fetchIPGeolocation()
-    }
-
-    private func requestCoreLocation(timeoutSeconds: TimeInterval) async -> CLLocation? {
+    private func requestCoreLocationWithFastTimeout() async -> CLLocation? {
         let status = locationManager.authorizationStatus
         if status == .denied || status == .restricted {
             return nil
         }
+
+        let timeoutSeconds: TimeInterval
         if status == .notDetermined {
             locationManager.requestWhenInUseAuthorization()
+            timeoutSeconds = Self.gpsNotDeterminedTimeoutSeconds
+        } else {
+            timeoutSeconds = Self.gpsAuthorizedTimeoutSeconds
         }
 
         if let cached = locationManager.location,
@@ -428,9 +472,14 @@ final class LocationWeatherEnvManager: NSObject, CLLocationManagerDelegate {
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        let latest = locations.last
+        guard let latest = locations.last else { return }
         Task { @MainActor [weak self] in
-            self?.finishLocationRequest(with: latest)
+            guard let self else { return }
+            if self.locationContinuation != nil {
+                self.finishLocationRequest(with: latest)
+            } else if self.manualLocation == nil && (self.awaitingDeferredGPSUpgrade || self.latestPayload?.source != .gps) {
+                self.triggerDeferredGPSUpgrade(with: latest)
+            }
         }
     }
 
@@ -446,8 +495,10 @@ final class LocationWeatherEnvManager: NSObject, CLLocationManagerDelegate {
             guard let self else { return }
             if status == .denied || status == .restricted {
                 self.finishLocationRequest(with: nil)
-            } else if status == .authorizedAlways || status == .authorized {
+            } else if status == .authorizedAlways {
                 if self.locationContinuation != nil {
+                    self.locationManager.requestLocation()
+                } else if self.manualLocation == nil && (self.awaitingDeferredGPSUpgrade || self.latestPayload?.source != .gps) {
                     self.locationManager.requestLocation()
                 }
             }
@@ -455,7 +506,6 @@ final class LocationWeatherEnvManager: NSObject, CLLocationManagerDelegate {
     }
 
     private func reverseGeocode(location: CLLocation) async -> (name: String, region: String?)? {
-        // 1. Try native CLGeocoder
         if let placemarks = try? await geocoder.reverseGeocodeLocation(location),
            let pm = placemarks.first {
             let rawName = pm.locality ?? pm.subAdministrativeArea ?? pm.administrativeArea ?? pm.name
@@ -465,10 +515,10 @@ final class LocationWeatherEnvManager: NSObject, CLLocationManagerDelegate {
                 return (clean, region != clean ? region : nil)
             }
         }
-        // 2. Fallback to Nominatim
         return await reverseGeocodeNominatim(
             latitude: location.coordinate.latitude,
-            longitude: location.coordinate.longitude
+            longitude: location.coordinate.longitude,
+            timeoutSeconds: Self.nominatimTimeoutSeconds
         )
     }
 
@@ -485,14 +535,19 @@ final class LocationWeatherEnvManager: NSObject, CLLocationManagerDelegate {
         let name: String?
     }
 
-    private func reverseGeocodeNominatim(latitude: Double, longitude: Double) async -> (name: String, region: String?)? {
+    private func reverseGeocodeNominatim(
+        latitude: Double,
+        longitude: Double,
+        timeoutSeconds: TimeInterval
+    ) async -> (name: String, region: String?)? {
         let latStr = String(format: "%.4f", locale: Locale(identifier: "en_US_POSIX"), latitude)
         let lonStr = String(format: "%.4f", locale: Locale(identifier: "en_US_POSIX"), longitude)
         guard let url = URL(string: "https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=\(latStr)&lon=\(lonStr)&zoom=10&accept-language=zh-CN") else {
             return nil
         }
         var req = URLRequest(url: url)
-        req.setValue("DeskLive-macOS/1.0", forHTTPHeaderField: "User-Agent")
+        req.timeoutInterval = timeoutSeconds
+        req.setValue("DeskLive-macOS/2.0", forHTTPHeaderField: "User-Agent")
 
         guard let (data, response) = try? await urlSession.data(for: req),
               let http = response as? HTTPURLResponse,
@@ -511,6 +566,14 @@ final class LocationWeatherEnvManager: NSObject, CLLocationManagerDelegate {
         return (clean, country != clean ? country : nil)
     }
 
+    private struct RawIPGeolocation: Sendable {
+        let city: String?
+        let region: String?
+        let country: String?
+        let latitude: Double
+        let longitude: Double
+    }
+
     private struct GeoJSResponse: Decodable {
         let city: String?
         let region: String?
@@ -519,34 +582,59 @@ final class LocationWeatherEnvManager: NSObject, CLLocationManagerDelegate {
         let longitude: String?
     }
 
-    private func fetchIPGeolocation() async throws -> ResolvedLocation {
-        guard let url = URL(string: "https://get.geojs.io/v1/ip/geo.json") else {
+    private struct IPWhoisResponse: Decodable {
+        let success: Bool?
+        let city: String?
+        let region: String?
+        let country: String?
+        let latitude: Double?
+        let longitude: Double?
+    }
+
+    private func fetchRawIPGeolocation() async throws -> RawIPGeolocation {
+        // Primary: GeoJS
+        if let url = URL(string: "https://get.geojs.io/v1/ip/geo.json") {
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 4.0
+            if let (data, response) = try? await urlSession.data(for: req),
+               let http = response as? HTTPURLResponse,
+               (200..<300).contains(http.statusCode),
+               let decoded = try? JSONDecoder().decode(GeoJSResponse.self, from: data),
+               let latStr = decoded.latitude, let lonStr = decoded.longitude,
+               let lat = Double(latStr), let lon = Double(lonStr),
+               lat.isFinite, lon.isFinite {
+                return RawIPGeolocation(
+                    city: decoded.city?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+                    region: decoded.region?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+                    country: decoded.country?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+                    latitude: lat,
+                    longitude: lon
+                )
+            }
+        }
+
+        // Secondary fallback: ipwho.is
+        guard let fallbackURL = URL(string: "https://ipwho.is/") else {
             throw URLError(.badURL)
         }
-        let (data, response) = try await urlSession.data(from: url)
+        var fallbackReq = URLRequest(url: fallbackURL)
+        fallbackReq.timeoutInterval = 4.0
+        let (data, response) = try await urlSession.data(for: fallbackReq)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw URLError(.badServerResponse)
         }
-        let decoded = try JSONDecoder().decode(GeoJSResponse.self, from: data)
-        guard let latStr = decoded.latitude, let lonStr = decoded.longitude,
-              let lat = Double(latStr), let lon = Double(lonStr),
+        let decoded = try JSONDecoder().decode(IPWhoisResponse.self, from: data)
+        guard decoded.success != false,
+              let lat = decoded.latitude, let lon = decoded.longitude,
               lat.isFinite, lon.isFinite else {
             throw NSError(domain: "DeskLiveLocation", code: 2, userInfo: [NSLocalizedDescriptionKey: "IP 定位返回坐标无效"])
         }
-
-        let localized = await reverseGeocodeNominatim(latitude: lat, longitude: lon)
-        let name = localized?.name
-            ?? decoded.city?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-            ?? decoded.region?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-            ?? formatCoordinateName(lat: lat, lon: lon)
-        let region = localized?.region ?? decoded.country?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-
-        return ResolvedLocation(
-            name: name,
-            regionLabel: region,
+        return RawIPGeolocation(
+            city: decoded.city?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            region: decoded.region?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            country: decoded.country?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
             latitude: lat,
-            longitude: lon,
-            source: .ip
+            longitude: lon
         )
     }
 
@@ -570,7 +658,7 @@ final class LocationWeatherEnvManager: NSObject, CLLocationManagerDelegate {
         let current: Current?
     }
 
-    private struct ForecastResult {
+    private struct ForecastResult: Sendable {
         let elevationM: Double?
         let utcOffsetSeconds: Int
         let timezone: String?
@@ -595,7 +683,9 @@ final class LocationWeatherEnvManager: NSObject, CLLocationManagerDelegate {
         ]
 
         guard let url = components.url else { throw URLError(.badURL) }
-        let (data, response) = try await urlSession.data(from: url)
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 5.0
+        let (data, response) = try await urlSession.data(for: req)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw URLError(.badServerResponse)
         }

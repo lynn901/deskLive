@@ -13,7 +13,15 @@ final class DesktopObstacleDetector {
     var onObstaclesUpdated: ((String, DesktopObstaclesPayload) -> Void)?
 
     private(set) var lastPayloadsByScreenKey: [String: DesktopObstaclesPayload] = [:]
+    private(set) var primaryScreenKey: String?
     private(set) var hasAccessibilityPermission: Bool = AXIsProcessTrusted()
+
+    var primaryScreenPayload: DesktopObstaclesPayload? {
+        if let primaryScreenKey, let payload = lastPayloadsByScreenKey[primaryScreenKey] {
+            return payload
+        }
+        return lastPayloadsByScreenKey.values.first
+    }
 
     private var pollTimer: Timer?
     private var desktopDirSource: DispatchSourceFileSystemObject?
@@ -21,9 +29,11 @@ final class DesktopObstacleDetector {
     private var debounceWorkItem: DispatchWorkItem?
     private let scanQueue = DispatchQueue(label: "com.desklive.obstacle-scan", qos: .utility)
     private var isScanning = false
+    private var pendingRescan = false
+    private var pendingForceEmit = false
     private let pollIntervalSeconds: TimeInterval
 
-    init(pollIntervalSeconds: TimeInterval = 2.0) {
+    init(pollIntervalSeconds: TimeInterval = 1.2) {
         self.pollIntervalSeconds = pollIntervalSeconds
     }
 
@@ -55,10 +65,15 @@ final class DesktopObstacleDetector {
 
     /// Triggers an immediate scan of all screens.
     func scanNow(forceEmit: Bool = false) {
-        guard !isScanning else { return }
+        if isScanning {
+            pendingRescan = true
+            pendingForceEmit = pendingForceEmit || forceEmit
+            return
+        }
         isScanning = true
 
         let screensSnapshot = captureScreenSnapshots()
+        primaryScreenKey = screensSnapshot.first(where: { $0.isPrimary })?.screenKey ?? screensSnapshot.first?.screenKey
         let ownWindows = ownWindowNumbersProvider?() ?? []
         let currentPID = ProcessInfo.processInfo.processIdentifier
         let desktopURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop", isDirectory: true)
@@ -74,6 +89,12 @@ final class DesktopObstacleDetector {
                 guard let self else { return }
                 self.isScanning = false
                 self.handleScanResults(results, forceEmit: forceEmit)
+                if self.pendingRescan {
+                    let nextForce = self.pendingForceEmit
+                    self.pendingRescan = false
+                    self.pendingForceEmit = false
+                    self.scanNow(forceEmit: nextForce)
+                }
             }
         }
     }
@@ -217,15 +238,16 @@ final class DesktopObstacleDetector {
         let hasAX = AXIsProcessTrusted()
         let updatedAt = Int64(Date().timeIntervalSince1970 * 1000)
 
-        let finderDesktopItems: [RawQuartzItem]
+        let finderScanResult: (items: [RawQuartzItem], foundContainer: Bool)
         if hasAX {
-            finderDesktopItems = scanFinderDesktopIconsAX(desktopURL: desktopURL)
+            finderScanResult = scanFinderDesktopIconsAX(desktopURL: desktopURL)
         } else {
-            finderDesktopItems = []
+            finderScanResult = ([], false)
         }
 
+        let shouldUseDirectoryFallback = !hasAX || !finderScanResult.foundContainer
         let fallbackDirectoryItems: [DesktopDirectoryItem]
-        if !hasAX {
+        if shouldUseDirectoryFallback {
             fallbackDirectoryItems = readDesktopDirectoryItems(at: desktopURL)
         } else {
             fallbackDirectoryItems = []
@@ -248,8 +270,8 @@ final class DesktopObstacleDetector {
             rawObstacles.append(contentsOf: chromeObstacles)
 
             // 2. Desktop files & folders
-            if hasAX {
-                for (idx, item) in finderDesktopItems.enumerated() {
+            if hasAX && finderScanResult.foundContainer {
+                for (idx, item) in finderScanResult.items.enumerated() {
                     if let norm = ObstacleGeometry.normalizeQuartzRect(item.quartzRect, in: screen.quartzFrame) {
                         rawObstacles.append(DesktopObstacle(
                             id: "desktop-ax-\(idx)",
@@ -264,6 +286,7 @@ final class DesktopObstacleDetector {
                 }
             } else if screen.isPrimary {
                 // Graceful fallback grid estimation on primary display when Accessibility isn't granted
+                // or Finder desktop container could not be inspected.
                 let topInset = max(0, screen.cocoaFrame.maxY - screen.cocoaVisibleFrame.maxY)
                 let bottomInset = max(0, screen.cocoaVisibleFrame.minY - screen.cocoaFrame.minY)
                 let rightInset = max(0, screen.cocoaFrame.maxX - screen.cocoaVisibleFrame.maxX)
@@ -307,9 +330,9 @@ final class DesktopObstacleDetector {
 
     // MARK: - Finder Accessibility Icon Scanner
 
-    private nonisolated static func scanFinderDesktopIconsAX(desktopURL: URL) -> [RawQuartzItem] {
+    private nonisolated static func scanFinderDesktopIconsAX(desktopURL: URL) -> (items: [RawQuartzItem], foundContainer: Bool) {
         guard let finderApp = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first else {
-            return []
+            return ([], false)
         }
 
         let appElement = AXUIElementCreateApplication(finderApp.processIdentifier)
@@ -341,6 +364,10 @@ final class DesktopObstacleDetector {
             }
         }
 
+        guard !desktopContainers.isEmpty else {
+            return ([], false)
+        }
+
         var collected: [RawQuartzItem] = []
         var visitedNodes = 0
         let maxNodes = 600
@@ -357,7 +384,7 @@ final class DesktopObstacleDetector {
             )
         }
 
-        return collected
+        return (collected, true)
     }
 
     private nonisolated static func collectDesktopIconItems(
