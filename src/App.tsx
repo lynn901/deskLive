@@ -413,18 +413,21 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  const resolveEnvTerrainPreset = (cfg: ForestEnvironmentConfig): TerrainPresetId => {
+    const fromEnv = cfg.envVars.DESKLIVE_TERRAIN_PRESET;
+    if (fromEnv === 'highland' || fromEnv === 'plains' || fromEnv === 'valley') {
+      return fromEnv;
+    }
+    return cfg.recommendedTerrainPreset;
+  };
+
   const applyRealEnvironmentConfig = (cfg: ForestEnvironmentConfig) => {
     setRealEnvConfig(cfg);
     setRealEnvLive(true);
     setRealEnvError(null);
 
     if (autoTerrainPresetRef.current) {
-      const targetTerrain =
-        cfg.envVars.DESKLIVE_TERRAIN_PRESET === 'highland' ||
-        cfg.envVars.DESKLIVE_TERRAIN_PRESET === 'plains' ||
-        cfg.envVars.DESKLIVE_TERRAIN_PRESET === 'valley'
-          ? cfg.envVars.DESKLIVE_TERRAIN_PRESET
-          : cfg.recommendedTerrainPreset;
+      const targetTerrain = resolveEnvTerrainPreset(cfg);
       setTerrainPreset((prev) => (prev === targetTerrain ? prev : targetTerrain));
     }
 
@@ -599,7 +602,8 @@ export default function App() {
   const handleToggleAutoTerrainPreset = (next: boolean) => {
     setAutoTerrainPreset(next);
     if (next && realEnvConfig) {
-      setTerrainPreset(realEnvConfig.recommendedTerrainPreset);
+      const targetTerrain = resolveEnvTerrainPreset(realEnvConfig);
+      setTerrainPreset((prev) => (prev === targetTerrain ? prev : targetTerrain));
     }
     if (isMacOSHost) {
       sendHostUpdateEnvSync({ applyTerrainPreset: next });

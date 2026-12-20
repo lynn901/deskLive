@@ -24,7 +24,10 @@ import {
   type ForestEnvironmentConfig,
 } from '../scene/realEnvLogic';
 import { TERRAIN_PRESETS } from '../scene/terrainMath';
-import type { DesktopEnvSyncStatus } from '../desktop/macosBridge';
+import {
+  formatSyncTimestamp,
+  type DesktopEnvSyncStatus,
+} from '../desktop/macosBridge';
 import {
   QUICK_CITY_PRESETS,
   searchRealCities,
@@ -90,6 +93,8 @@ export function LocalEnvironmentPopover({
   const [envListExpanded, setEnvListExpanded] = useState(false);
 
   if (!isOpen) return null;
+
+  const formattedLastSyncedAt = formatSyncTimestamp(envSyncStatus?.lastSyncedAt);
 
   const envEntries = STANDARD_DESKLIVE_ENV_KEYS.filter((k) =>
     Object.prototype.hasOwnProperty.call(activeEnvVars, k),
@@ -482,9 +487,9 @@ export function LocalEnvironmentPopover({
               )}
             </div>
 
-            {envSyncStatus?.lastSyncedAt && (
-              <p className={`text-[10px] ${muted}`}>
-                上次同步：{envSyncStatus.lastSyncedAt}
+            {formattedLastSyncedAt && (
+              <p className={`text-[10px] tabular-nums ${muted}`}>
+                上次同步：{formattedLastSyncedAt}
               </p>
             )}
             {envSyncStatus?.error && (

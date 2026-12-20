@@ -182,7 +182,10 @@ import {
   sanitizeDesktopObstacles,
   type DesktopObstacleRect,
 } from './desktopAvoidanceLogic';
-import { parseHostToWebMessage } from '../desktop/macosBridge';
+import {
+  formatSyncTimestamp,
+  parseHostToWebMessage,
+} from '../desktop/macosBridge';
 import {
   computeSoundscapeMix,
   type SoundscapeSceneState,
@@ -4262,6 +4265,20 @@ test('DESKLIVE_* environment variables, terrain recommendation, POSIX shell esca
   assert.equal(parsedMode.payload.mode, 'wallpaper');
   assert.equal(parseHostToWebMessage({ type: 'unknown-msg', payload: {} }), null);
   assert.equal(parseHostToWebMessage('not-json'), null);
+
+  // 5. Sync timestamp formatter handles macOS Int64 Unix ms, Unix seconds, ISO strings, and invalid values
+  const fromMs = formatSyncTimestamp(1766201880000);
+  assert.ok(fromMs !== null);
+  assert.match(fromMs, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+  assert.equal(formatSyncTimestamp('1766201880000'), fromMs);
+  assert.equal(formatSyncTimestamp(1766201880), fromMs);
+  const fromIso = formatSyncTimestamp('2026-12-20T03:38:00Z');
+  assert.ok(fromIso !== null);
+  assert.match(fromIso, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+  assert.equal(formatSyncTimestamp('刚刚'), '刚刚');
+  assert.equal(formatSyncTimestamp(undefined), null);
+  assert.equal(formatSyncTimestamp(Number.NaN), null);
+  assert.equal(formatSyncTimestamp('   '), null);
 });
 
 

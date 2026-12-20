@@ -21,7 +21,7 @@ export interface DesktopEnvSyncStatus {
   writeEnvFiles: boolean;
   syncLaunchctl: boolean;
   envFilePath: string;
-  lastSyncedAt?: string;
+  lastSyncedAt?: number | string;
   error?: string;
 }
 
@@ -118,6 +118,43 @@ let receiverInstalled = false;
 export function isMacOSDesktopHost(): boolean {
   if (typeof window === 'undefined') return false;
   return window.__DESKLIVE_MACOS__?.platform === 'macos';
+}
+
+function pad2(n: number): string {
+  return String(Math.floor(n)).padStart(2, '0');
+}
+
+function formatLocalDateTime(date: Date): string {
+  return (
+    `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ` +
+    `${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`
+  );
+}
+
+/**
+ * Formats a `syncStatus.lastSyncedAt` timestamp (Unix ms integer from macOS host,
+ * numeric string, or ISO-8601 string) into a readable local `YYYY-MM-DD HH:mm:ss` label.
+ */
+export function formatSyncTimestamp(value?: number | string): string | null {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || value <= 0) return null;
+    const ms = value < 1e11 ? value * 1000 : value;
+    const date = new Date(ms);
+    return Number.isNaN(date.getTime()) ? null : formatLocalDateTime(date);
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    if (/^\d+(\.\d+)?$/.test(trimmed)) {
+      return formatSyncTimestamp(Number(trimmed));
+    }
+    const parsedMs = Date.parse(trimmed);
+    if (Number.isFinite(parsedMs)) {
+      return formatLocalDateTime(new Date(parsedMs));
+    }
+    return trimmed;
+  }
+  return null;
 }
 
 export function getMacOSHostMetadata(): MacOSHostMetadata | null {
