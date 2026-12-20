@@ -1,15 +1,31 @@
 import Foundation
 
+public enum DeskLiveSurface: String, Codable, Equatable, Sendable, CaseIterable {
+    case wallpaper
+    case menubar
+}
+
 public enum DeskLiveBridgeContract {
     public static let urlScheme = "desklive"
     public static let entryURLString = "desklive://app/"
+    public static let wallpaperURLString = "desklive://app/?surface=wallpaper"
+    public static let menubarURLString = "desklive://app/?surface=menubar"
     public static let scriptMessageHandlerName = "deskLive"
-    public static let hostVersion = "1.0.0"
+    public static let hostVersion = "2.0.0"
     public static let hostPlatform = "macos"
 
-    public static var documentStartInjectionScript: String {
+    public static func entryURL(for surface: DeskLiveSurface) -> URL {
+        switch surface {
+        case .wallpaper:
+            return URL(string: wallpaperURLString)!
+        case .menubar:
+            return URL(string: menubarURLString)!
+        }
+    }
+
+    public static func documentStartInjectionScript(for surface: DeskLiveSurface) -> String {
         """
-        window.__DESKLIVE_MACOS__ = { platform: '\(hostPlatform)', version: '\(hostVersion)' };
+        window.__DESKLIVE_MACOS__ = { platform: '\(hostPlatform)', version: '\(hostVersion)', surface: '\(surface.rawValue)' };
         """
     }
 }
@@ -177,31 +193,10 @@ public struct DesktopEnvPayload: Codable, Equatable, Sendable {
     }
 }
 
-public enum DesktopWindowMode: String, Codable, Sendable {
-    case wallpaper
-    case interactive
-}
-
-public struct DesktopModePayload: Codable, Equatable, Sendable {
-    public let mode: DesktopWindowMode
-    public let avoidanceEnabled: Bool
-    public let debugOverlay: Bool
-
-    public init(
-        mode: DesktopWindowMode,
-        avoidanceEnabled: Bool,
-        debugOverlay: Bool
-    ) {
-        self.mode = mode
-        self.avoidanceEnabled = avoidanceEnabled
-        self.debugOverlay = debugOverlay
-    }
-}
-
 public enum HostToWebMessage: Equatable, Sendable {
     case desktopObstacles(DesktopObstaclesPayload)
     case desktopEnv(DesktopEnvPayload)
-    case desktopMode(DesktopModePayload)
+    case desktopSettings(DesktopSettingsPayload)
 
     private struct Envelope<Payload: Encodable>: Encodable {
         let type: String
@@ -217,8 +212,8 @@ public enum HostToWebMessage: Equatable, Sendable {
             data = try encoder.encode(Envelope(type: "desktop-obstacles", payload: payload))
         case .desktopEnv(let payload):
             data = try encoder.encode(Envelope(type: "desktop-env", payload: payload))
-        case .desktopMode(let payload):
-            data = try encoder.encode(Envelope(type: "desktop-mode", payload: payload))
+        case .desktopSettings(let payload):
+            data = try encoder.encode(Envelope(type: "desktop-settings", payload: payload.clamped()))
         }
         guard let json = String(data: data, encoding: .utf8) else {
             throw NSError(domain: "DeskLiveBridge", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to encode UTF-8 JSON"])
@@ -238,6 +233,14 @@ public enum HostToWebMessage: Equatable, Sendable {
 }
 
 // MARK: - Web -> Host Messages
+
+public struct ReadyRequest: Codable, Equatable, Sendable {
+    public let surface: DeskLiveSurface?
+
+    public init(surface: DeskLiveSurface? = nil) {
+        self.surface = surface
+    }
+}
 
 public enum PermissionSettingsKind: String, Codable, Sendable {
     case accessibility
@@ -261,37 +264,26 @@ public struct SelectLocationRequest: Codable, Equatable, Sendable {
 public struct UpdateEnvSyncRequest: Codable, Equatable, Sendable {
     public let writeEnvFiles: Bool?
     public let syncLaunchctl: Bool?
-    public let applyTerrainPreset: Bool?
 
     public init(
         writeEnvFiles: Bool? = nil,
-        syncLaunchctl: Bool? = nil,
-        applyTerrainPreset: Bool? = nil
+        syncLaunchctl: Bool? = nil
     ) {
         self.writeEnvFiles = writeEnvFiles
         self.syncLaunchctl = syncLaunchctl
-        self.applyTerrainPreset = applyTerrainPreset
-    }
-}
-
-public struct UpdateAvoidanceRequest: Codable, Equatable, Sendable {
-    public let enabled: Bool?
-    public let debugOverlay: Bool?
-
-    public init(enabled: Bool? = nil, debugOverlay: Bool? = nil) {
-        self.enabled = enabled
-        self.debugOverlay = debugOverlay
     }
 }
 
 public enum WebToHostMessage: Equatable, Sendable {
-    case ready
+    case ready(ReadyRequest)
+    case updateSettings(DesktopSettingsPatch)
     case requestRefreshLocation
     case selectLocation(SelectLocationRequest)
+    case resetAutoLocation
     case updateEnvSync(UpdateEnvSyncRequest)
-    case updateAvoidance(UpdateAvoidanceRequest)
-    case setMode(DesktopWindowMode)
     case openPermissionSettings(PermissionSettingsKind)
+    case openEnvFolder
+    case quitApp
 
     public static func parse(body: Any) -> WebToHostMessage? {
         if let jsonString = body as? String,
@@ -313,7 +305,13 @@ public enum WebToHostMessage: Equatable, Sendable {
 
         switch type {
         case "ready":
-            return .ready
+            let surface = (payload?["surface"] as? String).flatMap(DeskLiveSurface.init(rawValue:))
+            return .ready(ReadyRequest(surface: surface))
+
+        case "update-settings":
+            guard let payload else { return nil }
+            let patch = DesktopSettingsPatch.parse(dictionary: payload)
+            return .updateSettings(patch)
 
         case "request-refresh-location":
             return .requestRefreshLocation
@@ -334,30 +332,16 @@ public enum WebToHostMessage: Equatable, Sendable {
                 longitude: longitude
             ))
 
+        case "reset-auto-location":
+            return .resetAutoLocation
+
         case "update-env-sync":
             let writeEnvFiles = boolValue(payload?["writeEnvFiles"])
             let syncLaunchctl = boolValue(payload?["syncLaunchctl"])
-            let applyTerrainPreset = boolValue(payload?["applyTerrainPreset"])
             return .updateEnvSync(UpdateEnvSyncRequest(
                 writeEnvFiles: writeEnvFiles,
-                syncLaunchctl: syncLaunchctl,
-                applyTerrainPreset: applyTerrainPreset
+                syncLaunchctl: syncLaunchctl
             ))
-
-        case "update-avoidance":
-            let enabled = boolValue(payload?["enabled"])
-            let debugOverlay = boolValue(payload?["debugOverlay"])
-            return .updateAvoidance(UpdateAvoidanceRequest(
-                enabled: enabled,
-                debugOverlay: debugOverlay
-            ))
-
-        case "set-mode":
-            guard let modeRaw = payload?["mode"] as? String,
-                  let mode = DesktopWindowMode(rawValue: modeRaw) else {
-                return nil
-            }
-            return .setMode(mode)
 
         case "open-permission-settings":
             guard let kindRaw = payload?["kind"] as? String,
@@ -365,6 +349,12 @@ public enum WebToHostMessage: Equatable, Sendable {
                 return nil
             }
             return .openPermissionSettings(kind)
+
+        case "open-env-folder":
+            return .openEnvFolder
+
+        case "quit-app":
+            return .quitApp
 
         default:
             return nil
@@ -374,7 +364,12 @@ public enum WebToHostMessage: Equatable, Sendable {
     private static func doubleValue(_ value: Any?) -> Double? {
         if let d = value as? Double { return d }
         if let i = value as? Int { return Double(i) }
-        if let n = value as? NSNumber { return n.doubleValue }
+        if let n = value as? NSNumber {
+            if CFGetTypeID(n) == CFBooleanGetTypeID() {
+                return nil
+            }
+            return n.doubleValue
+        }
         if let s = value as? String { return Double(s) }
         return nil
     }
@@ -382,7 +377,6 @@ public enum WebToHostMessage: Equatable, Sendable {
     private static func boolValue(_ value: Any?) -> Bool? {
         if let b = value as? Bool { return b }
         if let n = value as? NSNumber {
-            // Avoid accidentally converting arbitrary strings/numbers if not boolean
             if CFGetTypeID(n) == CFBooleanGetTypeID() {
                 return n.boolValue
             }

@@ -343,11 +343,212 @@ final class DeskLiveCoreTests: XCTestCase {
         XCTAssertNil(decoded.envVars["bad-key;rm"])
     }
 
-    // MARK: - Bridge Contract & Local Asset Resolver
+    // MARK: - DesktopSettings Clamping, JSON & UserDefaults Store
 
-    func testWebToHostMessageParsingAll7Types() {
-        XCTAssertEqual(WebToHostMessage.parse(body: ["type": "ready"]), .ready)
+    func testDesktopSettingsDefaultsAndClamping() {
+        let defaults = DesktopSettingsPayload.default
+        XCTAssertEqual(defaults.cameraPitchDeg, 62.0, accuracy: 0.0001)
+        XCTAssertEqual(defaults.cameraYawDeg, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(defaults.cameraZoom, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(defaults.terrainPreset, .valley)
+        XCTAssertTrue(defaults.autoTerrainPreset)
+        XCTAssertEqual(defaults.worldAreaScale, 1.0, accuracy: 0.0001)
+        XCTAssertTrue(defaults.avoidanceEnabled)
+        XCTAssertFalse(defaults.debugOverlay)
+        XCTAssertFalse(defaults.audioEnabled)
+        XCTAssertEqual(defaults.audioVolume, 0.72, accuracy: 0.0001)
+
+        // Clamp below lower bounds
+        let low = DesktopSettingsPayload(
+            cameraPitchDeg: 5,
+            cameraYawDeg: -45,
+            cameraZoom: 0.1,
+            terrainPreset: .highland,
+            autoTerrainPreset: false,
+            worldAreaScale: 0.2,
+            avoidanceEnabled: false,
+            debugOverlay: true,
+            audioEnabled: true,
+            audioVolume: -0.5
+        )
+        XCTAssertEqual(low.cameraPitchDeg, 35.0, accuracy: 0.0001)
+        XCTAssertEqual(low.cameraYawDeg, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(low.cameraZoom, 0.65, accuracy: 0.0001)
+        XCTAssertEqual(low.worldAreaScale, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(low.audioVolume, 0.0, accuracy: 0.0001)
+
+        // Clamp above upper bounds
+        let high = DesktopSettingsPayload(
+            cameraPitchDeg: 120,
+            cameraYawDeg: 720,
+            cameraZoom: 3.5,
+            terrainPreset: .plains,
+            autoTerrainPreset: true,
+            worldAreaScale: 9.0,
+            avoidanceEnabled: true,
+            debugOverlay: false,
+            audioEnabled: true,
+            audioVolume: 2.5
+        )
+        XCTAssertEqual(high.cameraPitchDeg, 85.0, accuracy: 0.0001)
+        XCTAssertEqual(high.cameraYawDeg, 360.0, accuracy: 0.0001)
+        XCTAssertEqual(high.cameraZoom, 1.65, accuracy: 0.0001)
+        XCTAssertEqual(high.worldAreaScale, 4.0, accuracy: 0.0001)
+        XCTAssertEqual(high.audioVolume, 1.0, accuracy: 0.0001)
+
+        // Non-finite values fall back safely to defaults
+        let nonFinite = DesktopSettingsPayload(
+            cameraPitchDeg: .nan,
+            cameraYawDeg: .infinity,
+            cameraZoom: -.infinity,
+            worldAreaScale: .nan,
+            audioVolume: .infinity
+        )
+        XCTAssertEqual(nonFinite.cameraPitchDeg, 62.0, accuracy: 0.0001)
+        XCTAssertEqual(nonFinite.cameraYawDeg, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(nonFinite.cameraZoom, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(nonFinite.worldAreaScale, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(nonFinite.audioVolume, 0.72, accuracy: 0.0001)
+    }
+
+    func testDesktopSettingsPatchMergeAndJSONRoundTrip() throws {
+        let base = DesktopSettingsPayload.default
+        let patch = DesktopSettingsPatch(
+            cameraPitchDeg: 78.5,
+            cameraYawDeg: 135,
+            cameraZoom: 1.4,
+            terrainPreset: .highland,
+            autoTerrainPreset: false,
+            worldAreaScale: 2.5,
+            avoidanceEnabled: true,
+            debugOverlay: true,
+            audioEnabled: true,
+            audioVolume: 0.55
+        )
+        let merged = base.merging(patch)
+        let data = try JSONEncoder().encode(merged)
+        let decoded = try JSONDecoder().decode(DesktopSettingsPayload.self, from: data)
+        XCTAssertEqual(decoded, merged)
+
+        // Decoding partial + out-of-range JSON fills missing fields with defaults and clamps out-of-range fields
+        let partialJSON = #"{"cameraPitchDeg": 12, "worldAreaScale": 8.0, "audioEnabled": true}"#
+        let partialDecoded = try JSONDecoder().decode(DesktopSettingsPayload.self, from: Data(partialJSON.utf8))
+        XCTAssertEqual(partialDecoded.cameraPitchDeg, 35.0, accuracy: 0.0001)
+        XCTAssertEqual(partialDecoded.worldAreaScale, 4.0, accuracy: 0.0001)
+        XCTAssertTrue(partialDecoded.audioEnabled)
+        XCTAssertEqual(partialDecoded.cameraYawDeg, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(partialDecoded.terrainPreset, .valley)
+        XCTAssertEqual(partialDecoded.audioVolume, 0.72, accuracy: 0.0001)
+    }
+
+    func testDesktopSettingsStoreUserDefaultsPersistence() {
+        let suiteName = "com.desklive.tests.settings.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Fresh store returns default settings
+        XCTAssertEqual(DesktopSettingsStore.load(from: defaults), .default)
+
+        // Save out-of-range settings and verify clamped persistence
+        let custom = DesktopSettingsPayload(
+            cameraPitchDeg: 99,
+            cameraYawDeg: 210,
+            cameraZoom: 1.25,
+            terrainPreset: .plains,
+            autoTerrainPreset: false,
+            worldAreaScale: 3.0,
+            avoidanceEnabled: false,
+            debugOverlay: true,
+            audioEnabled: true,
+            audioVolume: 0.4
+        )
+        DesktopSettingsStore.save(custom, to: defaults)
+
+        let loaded = DesktopSettingsStore.load(from: defaults)
+        XCTAssertEqual(loaded.cameraPitchDeg, 85.0, accuracy: 0.0001)
+        XCTAssertEqual(loaded.cameraYawDeg, 210.0, accuracy: 0.0001)
+        XCTAssertEqual(loaded.cameraZoom, 1.25, accuracy: 0.0001)
+        XCTAssertEqual(loaded.terrainPreset, .plains)
+        XCTAssertFalse(loaded.autoTerrainPreset)
+        XCTAssertEqual(loaded.worldAreaScale, 3.0, accuracy: 0.0001)
+        XCTAssertFalse(loaded.avoidanceEnabled)
+        XCTAssertTrue(loaded.debugOverlay)
+        XCTAssertTrue(loaded.audioEnabled)
+        XCTAssertEqual(loaded.audioVolume, 0.4, accuracy: 0.0001)
+    }
+
+    // MARK: - Bridge Contract v2 & Local Asset Resolver
+
+    func testBridgeContractV2SurfaceURLsAndInjectionScripts() {
+        XCTAssertEqual(DeskLiveBridgeContract.hostVersion, "2.0.0")
+        XCTAssertEqual(DeskLiveBridgeContract.entryURL(for: .wallpaper).absoluteString, "desklive://app/?surface=wallpaper")
+        XCTAssertEqual(DeskLiveBridgeContract.entryURL(for: .menubar).absoluteString, "desklive://app/?surface=menubar")
+
+        let wallpaperScript = DeskLiveBridgeContract.documentStartInjectionScript(for: .wallpaper)
+        XCTAssertTrue(wallpaperScript.contains("platform: 'macos'"))
+        XCTAssertTrue(wallpaperScript.contains("version: '2.0.0'"))
+        XCTAssertTrue(wallpaperScript.contains("surface: 'wallpaper'"))
+
+        let menubarScript = DeskLiveBridgeContract.documentStartInjectionScript(for: .menubar)
+        XCTAssertTrue(menubarScript.contains("platform: 'macos'"))
+        XCTAssertTrue(menubarScript.contains("version: '2.0.0'"))
+        XCTAssertTrue(menubarScript.contains("surface: 'menubar'"))
+    }
+
+    func testWebToHostMessageParsingAll9TypesV2() {
+        // 1. ready (without surface & with surface)
+        XCTAssertEqual(WebToHostMessage.parse(body: ["type": "ready"]), .ready(ReadyRequest(surface: nil)))
+        XCTAssertEqual(
+            WebToHostMessage.parse(body: ["type": "ready", "payload": ["surface": "wallpaper"]]),
+            .ready(ReadyRequest(surface: .wallpaper))
+        )
+        XCTAssertEqual(
+            WebToHostMessage.parse(body: ["type": "ready", "payload": ["surface": "menubar"]]),
+            .ready(ReadyRequest(surface: .menubar))
+        )
+
+        // 2. update-settings (including partial update + JSON string input)
+        XCTAssertEqual(
+            WebToHostMessage.parse(body: [
+                "type": "update-settings",
+                "payload": [
+                    "cameraPitchDeg": 70,
+                    "cameraYawDeg": 90.5,
+                    "cameraZoom": 1.2,
+                    "terrainPreset": "highland",
+                    "autoTerrainPreset": false,
+                    "worldAreaScale": 2.0,
+                    "avoidanceEnabled": true,
+                    "debugOverlay": true,
+                    "audioEnabled": true,
+                    "audioVolume": 0.6
+                ]
+            ]),
+            .updateSettings(DesktopSettingsPatch(
+                cameraPitchDeg: 70,
+                cameraYawDeg: 90.5,
+                cameraZoom: 1.2,
+                terrainPreset: .highland,
+                autoTerrainPreset: false,
+                worldAreaScale: 2.0,
+                avoidanceEnabled: true,
+                debugOverlay: true,
+                audioEnabled: true,
+                audioVolume: 0.6
+            ))
+        )
+        XCTAssertEqual(
+            WebToHostMessage.parse(body: #"{"type":"update-settings","payload":{"cameraPitchDeg":55,"audioEnabled":true}}"#),
+            .updateSettings(DesktopSettingsPatch(cameraPitchDeg: 55, audioEnabled: true))
+        )
+
+        // 3. request-refresh-location
         XCTAssertEqual(WebToHostMessage.parse(body: ["type": "request-refresh-location"]), .requestRefreshLocation)
+
+        // 4. select-location
         XCTAssertEqual(
             WebToHostMessage.parse(body: [
                 "type": "select-location",
@@ -355,40 +556,67 @@ final class DeskLiveCoreTests: XCTestCase {
             ]),
             .selectLocation(SelectLocationRequest(name: "东京", regionLabel: "日本", latitude: 35.6762, longitude: 139.6503))
         )
+
+        // 5. reset-auto-location
+        XCTAssertEqual(WebToHostMessage.parse(body: ["type": "reset-auto-location"]), .resetAutoLocation)
+
+        // 6. update-env-sync
         XCTAssertEqual(
             WebToHostMessage.parse(body: [
                 "type": "update-env-sync",
-                "payload": ["writeEnvFiles": true, "syncLaunchctl": false, "applyTerrainPreset": true]
+                "payload": ["writeEnvFiles": true, "syncLaunchctl": false]
             ]),
-            .updateEnvSync(UpdateEnvSyncRequest(writeEnvFiles: true, syncLaunchctl: false, applyTerrainPreset: true))
+            .updateEnvSync(UpdateEnvSyncRequest(writeEnvFiles: true, syncLaunchctl: false))
         )
-        XCTAssertEqual(
-            WebToHostMessage.parse(body: [
-                "type": "update-avoidance",
-                "payload": ["enabled": true, "debugOverlay": true]
-            ]),
-            .updateAvoidance(UpdateAvoidanceRequest(enabled: true, debugOverlay: true))
-        )
-        XCTAssertEqual(
-            WebToHostMessage.parse(body: ["type": "set-mode", "payload": ["mode": "interactive"]]),
-            .setMode(.interactive)
-        )
+
+        // 7. open-permission-settings
         XCTAssertEqual(
             WebToHostMessage.parse(body: ["type": "open-permission-settings", "payload": ["kind": "accessibility"]]),
             .openPermissionSettings(.accessibility)
         )
+        XCTAssertEqual(
+            WebToHostMessage.parse(body: ["type": "open-permission-settings", "payload": ["kind": "location"]]),
+            .openPermissionSettings(.location)
+        )
+
+        // 8. open-env-folder
+        XCTAssertEqual(WebToHostMessage.parse(body: ["type": "open-env-folder"]), .openEnvFolder)
+
+        // 9. quit-app
+        XCTAssertEqual(WebToHostMessage.parse(body: ["type": "quit-app"]), .quitApp)
+
+        // Removed v1 messages are ignored safely
+        XCTAssertNil(WebToHostMessage.parse(body: ["type": "set-mode", "payload": ["mode": "interactive"]]))
+        XCTAssertNil(WebToHostMessage.parse(body: ["type": "update-avoidance", "payload": ["enabled": true]]))
     }
 
-    func testHostToWebJavascriptDispatchSnippet() throws {
-        let msg = HostToWebMessage.desktopMode(
-            DesktopModePayload(mode: .wallpaper, avoidanceEnabled: true, debugOverlay: false)
+    func testHostToWebJavascriptDispatchSnippetSettingsV2() throws {
+        let settings = DesktopSettingsPayload(
+            cameraPitchDeg: 68,
+            cameraYawDeg: 45,
+            cameraZoom: 1.15,
+            terrainPreset: .valley,
+            autoTerrainPreset: true,
+            worldAreaScale: 2.0,
+            avoidanceEnabled: true,
+            debugOverlay: false,
+            audioEnabled: true,
+            audioVolume: 0.8
         )
+        let msg = HostToWebMessage.desktopSettings(settings)
         let js = try msg.javascriptDispatchSnippet()
         XCTAssertTrue(js.contains("window.__DESKLIVE_RECEIVE__"))
-        XCTAssertTrue(js.contains("\"type\":\"desktop-mode\""))
-        XCTAssertTrue(js.contains("\"mode\":\"wallpaper\""))
+        XCTAssertTrue(js.contains("\"type\":\"desktop-settings\""))
+        XCTAssertTrue(js.contains("\"cameraPitchDeg\":68"))
+        XCTAssertTrue(js.contains("\"cameraYawDeg\":45"))
+        XCTAssertTrue(js.contains("\"cameraZoom\":1.15"))
+        XCTAssertTrue(js.contains("\"terrainPreset\":\"valley\""))
+        XCTAssertTrue(js.contains("\"autoTerrainPreset\":true"))
+        XCTAssertTrue(js.contains("\"worldAreaScale\":2"))
         XCTAssertTrue(js.contains("\"avoidanceEnabled\":true"))
         XCTAssertTrue(js.contains("\"debugOverlay\":false"))
+        XCTAssertTrue(js.contains("\"audioEnabled\":true"))
+        XCTAssertTrue(js.contains("\"audioVolume\":0.8"))
     }
 
     func testLocalAssetResolverSpaFallbackAndTraversalGuard() throws {

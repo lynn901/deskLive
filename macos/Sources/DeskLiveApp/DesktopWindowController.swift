@@ -4,8 +4,8 @@ import Foundation
 import WebKit
 import DeskLiveCore
 
-/// Weak proxy to prevent retain cycles between `WKUserContentController` and `DesktopWindowController`.
-private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+/// Weak proxy to prevent retain cycles between `WKUserContentController` and host controllers.
+final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
     weak var delegate: WKScriptMessageHandler?
 
     init(delegate: WKScriptMessageHandler) {
@@ -17,35 +17,14 @@ private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
     }
 }
 
-/// Custom borderless NSWindow that acts as a non-interactive desktop wallpaper by default
-/// and promotes cleanly to an interactive key window when the user enters interactive mode.
+/// Borderless non-interactive NSWindow permanently pinned to the macOS desktop wallpaper layer.
 final class DesktopWallpaperWindow: NSWindow {
-    var allowsKeyFocus: Bool = false
-    var onEscapeKeyPressed: (() -> Void)?
-
-    override var canBecomeKey: Bool {
-        allowsKeyFocus
-    }
-
-    override var canBecomeMain: Bool {
-        allowsKeyFocus
-    }
-
-    override func cancelOperation(_ sender: Any?) {
-        onEscapeKeyPressed?()
-    }
-
-    override func keyDown(with event: NSEvent) {
-        // Escape key (keyCode 53) exits interactive mode back to wallpaper layer
-        if event.keyCode == 53, allowsKeyFocus {
-            onEscapeKeyPressed?()
-            return
-        }
-        super.keyDown(with: event)
-    }
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
 }
 
-/// Manages multi-screen wallpaper/interactive windows and bidirectional JS <-> Swift bridge messaging.
+/// Manages multi-screen desktop wallpaper windows and bidirectional JS <-> Swift bridge messaging
+/// for the `wallpaper` surface (`desklive://app/?surface=wallpaper`).
 @MainActor
 final class DesktopWindowController: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     struct ManagedScreen {
@@ -55,19 +34,14 @@ final class DesktopWindowController: NSObject, WKScriptMessageHandler, WKNavigat
         var isLoaded: Bool = false
     }
 
-    private(set) var mode: DesktopWindowMode = .wallpaper
-    private(set) var avoidanceEnabled: Bool = true
-    private(set) var debugOverlay: Bool = false
-
     private var managedScreens: [ManagedScreen] = []
     private let schemeHandler: LocalAssetSchemeHandler
     private var screenObserver: NSObjectProtocol?
 
-    var onWebMessage: ((WebToHostMessage) -> Void)?
-    var onModeChanged: ((DesktopModePayload) -> Void)?
+    var onWebMessage: ((WebToHostMessage, WKWebView, String?) -> Void)?
     var onScreensChanged: (() -> Void)?
 
-    /// Window numbers belonging to DeskLive itself, used by `DesktopObstacleDetector` to avoid self-detection.
+    /// Window numbers belonging to DeskLive wallpaper windows, used by `DesktopObstacleDetector` to avoid self-detection.
     var ownWindowNumbers: Set<UInt32> {
         var ids = Set<UInt32>()
         for entry in managedScreens {
@@ -79,16 +53,8 @@ final class DesktopWindowController: NSObject, WKScriptMessageHandler, WKNavigat
         return ids
     }
 
-    var currentModePayload: DesktopModePayload {
-        DesktopModePayload(
-            mode: mode,
-            avoidanceEnabled: avoidanceEnabled,
-            debugOverlay: debugOverlay
-        )
-    }
-
-    override init() {
-        self.schemeHandler = LocalAssetSchemeHandler()
+    init(schemeHandler: LocalAssetSchemeHandler? = nil) {
+        self.schemeHandler = schemeHandler ?? LocalAssetSchemeHandler()
         super.init()
         setupScreenChangeObserver()
     }
@@ -114,39 +80,20 @@ final class DesktopWindowController: NSObject, WKScriptMessageHandler, WKNavigat
         managedScreens.removeAll()
     }
 
-    func setMode(_ newMode: DesktopWindowMode) {
-        let changed = (mode != newMode)
-        mode = newMode
-        applyWindowLayerAndFocus()
-        pushModeToAllWebViews()
-        if changed {
-            onModeChanged?(currentModePayload)
-        }
-    }
-
-    func toggleMode() {
-        setMode(mode == .wallpaper ? .interactive : .wallpaper)
-    }
-
-    func updateAvoidance(enabled: Bool? = nil, debugOverlay: Bool? = nil) {
-        if let enabled {
-            self.avoidanceEnabled = enabled
-        }
-        if let debugOverlay {
-            self.debugOverlay = debugOverlay
-        }
-        pushModeToAllWebViews()
-        onModeChanged?(currentModePayload)
-    }
-
     func reloadAllWebViews() {
-        guard let url = URL(string: DeskLiveBridgeContract.entryURLString) else { return }
+        let url = DeskLiveBridgeContract.entryURL(for: .wallpaper)
         for entry in managedScreens {
             entry.webView.load(URLRequest(url: url))
         }
     }
 
-    /// Sends a Host -> Web message to all active WebViews.
+    /// Sends a Host -> Web message to a single target WebView.
+    func send(_ message: HostToWebMessage, to webView: WKWebView) {
+        guard let script = try? message.javascriptDispatchSnippet() else { return }
+        webView.evaluateJavaScript(script, completionHandler: nil)
+    }
+
+    /// Sends a Host -> Web message to all active wallpaper WebViews.
     func broadcast(_ message: HostToWebMessage) {
         guard let script = try? message.javascriptDispatchSnippet() else { return }
         for entry in managedScreens {
@@ -154,7 +101,7 @@ final class DesktopWindowController: NSObject, WKScriptMessageHandler, WKNavigat
         }
     }
 
-    /// Sends screen-specific obstacles to the matching screen's WebView (or primary if matched by key).
+    /// Sends screen-specific obstacles to the matching screen's wallpaper WebView.
     func sendObstacles(_ payload: DesktopObstaclesPayload, forScreenKey screenKey: String) {
         let message = HostToWebMessage.desktopObstacles(payload)
         guard let script = try? message.javascriptDispatchSnippet() else { return }
@@ -166,11 +113,7 @@ final class DesktopWindowController: NSObject, WKScriptMessageHandler, WKNavigat
         }
     }
 
-    func pushModeToAllWebViews() {
-        broadcast(.desktopMode(currentModePayload))
-    }
-
-    // MARK: - Multi-Screen Window Management
+    // MARK: - Multi-Screen Wallpaper Window Management
 
     private func setupScreenChangeObserver() {
         screenObserver = NotificationCenter.default.addObserver(
@@ -220,7 +163,7 @@ final class DesktopWindowController: NSObject, WKScriptMessageHandler, WKNavigat
         }
 
         managedScreens = nextScreens
-        applyWindowLayerAndFocus()
+        applyWallpaperWindowAttributes()
     }
 
     private func createManagedScreen(for screen: NSScreen, key: String) -> ManagedScreen {
@@ -239,12 +182,8 @@ final class DesktopWindowController: NSObject, WKScriptMessageHandler, WKNavigat
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.isMovableByWindowBackground = false
-        window.acceptsMouseMovedEvents = true
-        window.onEscapeKeyPressed = { [weak self] in
-            Task { @MainActor in
-                self?.setMode(.wallpaper)
-            }
-        }
+        window.ignoresMouseEvents = true
+        window.acceptsMouseMovedEvents = false
 
         let config = makeWebViewConfiguration()
         let webView = WKWebView(frame: NSRect(origin: .zero, size: screen.frame.size), configuration: config)
@@ -254,9 +193,8 @@ final class DesktopWindowController: NSObject, WKScriptMessageHandler, WKNavigat
 
         window.contentView = webView
 
-        if let url = URL(string: DeskLiveBridgeContract.entryURLString) {
-            webView.load(URLRequest(url: url))
-        }
+        let url = DeskLiveBridgeContract.entryURL(for: .wallpaper)
+        webView.load(URLRequest(url: url))
 
         return ManagedScreen(screenKey: key, window: window, webView: webView, isLoaded: false)
     }
@@ -267,7 +205,7 @@ final class DesktopWindowController: NSObject, WKScriptMessageHandler, WKNavigat
 
         let userContentController = WKUserContentController()
         let hostFlagScript = WKUserScript(
-            source: DeskLiveBridgeContract.documentStartInjectionScript,
+            source: DeskLiveBridgeContract.documentStartInjectionScript(for: .wallpaper),
             injectionTime: .atDocumentStart,
             forMainFrameOnly: true
         )
@@ -282,35 +220,21 @@ final class DesktopWindowController: NSObject, WKScriptMessageHandler, WKNavigat
         return config
     }
 
-    private func applyWindowLayerAndFocus() {
+    private func applyWallpaperWindowAttributes() {
         let wallpaperLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) - 1)
-        let interactiveScreenKey = Self.preferredInteractiveScreenKey()
 
         for entry in managedScreens {
             let window = entry.window
-            let isInteractiveTarget = (mode == .interactive && entry.screenKey == interactiveScreenKey)
-
-            if isInteractiveTarget {
-                window.allowsKeyFocus = true
-                window.ignoresMouseEvents = false
-                window.level = .floating
-                window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-                window.orderFrontRegardless()
-                window.makeKeyAndOrderFront(nil)
-                NSApp.activate(ignoringOtherApps: true)
-            } else {
-                window.allowsKeyFocus = false
-                window.ignoresMouseEvents = true
-                window.level = wallpaperLevel
-                window.collectionBehavior = [
-                    .canJoinAllSpaces,
-                    .stationary,
-                    .ignoresCycle,
-                    .fullScreenAuxiliary
-                ]
-                window.orderBack(nil)
-                window.orderFront(nil)
-            }
+            window.ignoresMouseEvents = true
+            window.level = wallpaperLevel
+            window.collectionBehavior = [
+                .canJoinAllSpaces,
+                .stationary,
+                .ignoresCycle,
+                .fullScreenAuxiliary
+            ]
+            window.orderBack(nil)
+            window.orderFront(nil)
         }
     }
 
@@ -321,15 +245,8 @@ final class DesktopWindowController: NSObject, WKScriptMessageHandler, WKNavigat
         return "display-\(Int(screen.frame.origin.x))x\(Int(screen.frame.origin.y))"
     }
 
-    private static func preferredInteractiveScreenKey() -> String {
-        let mouseLocation = NSEvent.mouseLocation
-        if let screenUnderCursor = NSScreen.screens.first(where: { NSMouseInRect(mouseLocation, $0.frame, false) }) {
-            return screenIdentifier(for: screenUnderCursor)
-        }
-        if let main = NSScreen.main ?? NSScreen.screens.first {
-            return screenIdentifier(for: main)
-        }
-        return ""
+    private func screenKey(for webView: WKWebView) -> String? {
+        managedScreens.first(where: { $0.webView === webView })?.screenKey
     }
 
     // MARK: - WKScriptMessageHandler
@@ -340,17 +257,19 @@ final class DesktopWindowController: NSObject, WKScriptMessageHandler, WKNavigat
     ) {
         guard message.name == DeskLiveBridgeContract.scriptMessageHandlerName else { return }
         guard let parsed = WebToHostMessage.parse(body: message.body) else { return }
-        onWebMessage?(parsed)
+        guard let sourceWebView = message.webView else { return }
+        onWebMessage?(parsed, sourceWebView, screenKey(for: sourceWebView))
     }
 
     // MARK: - WKNavigationDelegate
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        var matchedKey: String?
         if let idx = managedScreens.firstIndex(where: { $0.webView === webView }) {
             managedScreens[idx].isLoaded = true
+            matchedKey = managedScreens[idx].screenKey
         }
-        pushModeToAllWebViews()
-        onWebMessage?(.ready)
+        onWebMessage?(.ready(ReadyRequest(surface: .wallpaper)), webView, matchedKey)
     }
 
     func webView(
@@ -362,7 +281,6 @@ final class DesktopWindowController: NSObject, WKScriptMessageHandler, WKNavigat
             decisionHandler(.allow)
             return
         }
-        // Keep desklive:// and about: inside the WebView; open external clicked links in default browser
         if url.scheme == DeskLiveBridgeContract.urlScheme || url.scheme == "about" {
             decisionHandler(.allow)
             return

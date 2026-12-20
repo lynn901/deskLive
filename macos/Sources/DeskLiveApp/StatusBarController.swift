@@ -1,61 +1,125 @@
 import AppKit
 import Foundation
+import WebKit
 import DeskLiveCore
 
-/// Permanent macOS menu bar controller exposing wallpaper/interactive switching,
-/// desktop obstacle avoidance toggles, environment variable sync, clipboard export,
-/// permission settings shortcuts, and app quit.
+/// Hosts the lightweight `surface=menubar` WKWebView inside an `NSPopover` with native translucency.
 @MainActor
-final class StatusBarController: NSObject, NSMenuDelegate {
-    struct State {
-        var mode: DesktopWindowMode = .wallpaper
-        var avoidanceEnabled: Bool = true
-        var debugOverlay: Bool = false
-        var hasAccessibilityPermission: Bool = false
-        var obstacleCount: Int = 0
-        var writeEnvFiles: Bool = true
-        var syncLaunchctl: Bool = false
-        var locationSummary: String = "定位中..."
-        var envDirectoryPath: String = EnvFileSerializer.defaultConfigDirectoryURL().path
+private final class MenuBarPopoverViewController: NSViewController {
+    let webView: WKWebView
+    private let preferredSize: NSSize
+
+    init(webView: WKWebView, preferredSize: NSSize) {
+        self.webView = webView
+        self.preferredSize = preferredSize
+        super.init(nibName: nil, bundle: nil)
     }
 
-    var onToggleMode: (() -> Void)?
-    var onToggleAvoidance: (() -> Void)?
-    var onToggleDebugOverlay: (() -> Void)?
-    var onRescanDesktop: (() -> Void)?
-    var onRefreshLocationEnv: (() -> Void)?
-    var onToggleWriteEnvFiles: (() -> Void)?
-    var onToggleSyncLaunchctl: (() -> Void)?
-    var onClearLaunchctlEnv: (() -> Void)?
-    var onCopyShellExports: (() -> Void)?
-    var onOpenEnvDirectory: (() -> Void)?
-    var onOpenAccessibilitySettings: (() -> Void)?
-    var onOpenLocationSettings: (() -> Void)?
-    var onReloadScene: (() -> Void)?
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func loadView() {
+        let container = NSVisualEffectView(frame: NSRect(origin: .zero, size: preferredSize))
+        container.material = .popover
+        container.blendingMode = .behindWindow
+        container.state = .active
+        container.autoresizingMask = [.width, .height]
+
+        webView.frame = container.bounds
+        webView.autoresizingMask = [.width, .height]
+        container.addSubview(webView)
+
+        self.view = container
+        self.preferredContentSize = preferredSize
+    }
+}
+
+/// Manages the permanent macOS menu bar item:
+/// - Left-click toggles a native `NSPopover` embedding the lightweight `desklive://app/?surface=menubar` control widget.
+/// - Right-click (or Ctrl-click) opens a minimal fallback menu (Refresh Location, Quit DeskLive).
+@MainActor
+final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate, WKScriptMessageHandler, WKNavigationDelegate {
+    static let defaultPopoverSize = NSSize(width: 360, height: 560)
+
+    var onWebMessage: ((WebToHostMessage, WKWebView) -> Void)?
+    var onPopoverWillShow: ((WKWebView) -> Void)?
+    var onRefreshLocation: (() -> Void)?
     var onQuit: (() -> Void)?
 
+    private let schemeHandler: LocalAssetSchemeHandler
     private var statusItem: NSStatusItem?
-    private let menu = NSMenu()
-    private var state = State()
+    private let popover = NSPopover()
+    private var popoverWebView: WKWebView?
+    private var isPopoverWebViewLoaded = false
+    private let fallbackMenu = NSMenu()
+    private var globalClickMonitor: Any?
+    private var resignActiveObserver: NSObjectProtocol?
 
-    private let headerItem = NSMenuItem(title: "DeskLive · 绿野绘卷", action: nil, keyEquivalent: "")
-    private let envSummaryItem = NSMenuItem(title: "位置与天气：获取中...", action: nil, keyEquivalent: "")
-    private let modeItem = NSMenuItem(title: "切换到交互模式", action: #selector(handleToggleMode), keyEquivalent: "i")
-    private let avoidanceItem = NSMenuItem(title: "启用桌面自动避让", action: #selector(handleToggleAvoidance), keyEquivalent: "a")
-    private let debugOverlayItem = NSMenuItem(title: "显示避让调试框", action: #selector(handleToggleDebugOverlay), keyEquivalent: "d")
-    private let rescanItem = NSMenuItem(title: "立即扫描桌面布局", action: #selector(handleRescanDesktop), keyEquivalent: "")
-    private let refreshLocationItem = NSMenuItem(title: "立即刷新位置、天气与环境变量", action: #selector(handleRefreshLocationEnv), keyEquivalent: "r")
-    private let writeEnvFilesItem = NSMenuItem(title: "写入 ~/.config/desklive/env.sh & env.json", action: #selector(handleToggleWriteEnvFiles), keyEquivalent: "")
-    private let syncLaunchctlItem = NSMenuItem(title: "同步到 launchctl 用户会话环境变量", action: #selector(handleToggleSyncLaunchctl), keyEquivalent: "")
-    private let clearLaunchctlItem = NSMenuItem(title: "清除 launchctl 中的 DESKLIVE_* 变量", action: #selector(handleClearLaunchctlEnv), keyEquivalent: "")
-    private let copyExportsItem = NSMenuItem(title: "复制 export 环境变量命令", action: #selector(handleCopyShellExports), keyEquivalent: "c")
-    private let openEnvDirItem = NSMenuItem(title: "在 Finder 中打开环境变量目录", action: #selector(handleOpenEnvDirectory), keyEquivalent: "")
-    private let accessibilitySettingsItem = NSMenuItem(title: "打开系统「辅助功能」权限设置", action: #selector(handleOpenAccessibilitySettings), keyEquivalent: "")
-    private let locationSettingsItem = NSMenuItem(title: "打开系统「定位服务」权限设置", action: #selector(handleOpenLocationSettings), keyEquivalent: "")
-    private let reloadSceneItem = NSMenuItem(title: "重新加载 3D 场景", action: #selector(handleReloadScene), keyEquivalent: "")
-    private let quitItem = NSMenuItem(title: "退出 DeskLive", action: #selector(handleQuit), keyEquivalent: "q")
+    /// Window number of the popover window when visible, so obstacle detection excludes DeskLive UI.
+    var ownWindowNumbers: Set<UInt32> {
+        guard let windowNumber = popover.contentViewController?.view.window?.windowNumber,
+              windowNumber > 0 else {
+            return []
+        }
+        return [UInt32(windowNumber)]
+    }
+
+    init(schemeHandler: LocalAssetSchemeHandler? = nil) {
+        self.schemeHandler = schemeHandler ?? LocalAssetSchemeHandler()
+        super.init()
+    }
+
+    deinit {
+        if let monitor = globalClickMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
+        if let observer = resignActiveObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
 
     func setup() {
+        setupFallbackMenu()
+        setupPopover()
+        setupStatusItem()
+    }
+
+    func shutdown() {
+        stopDismissMonitors()
+        if popover.isShown {
+            popover.performClose(nil)
+        }
+        if let webView = popoverWebView {
+            webView.configuration.userContentController.removeScriptMessageHandler(
+                forName: DeskLiveBridgeContract.scriptMessageHandlerName
+            )
+            webView.navigationDelegate = nil
+        }
+        popoverWebView = nil
+        if let item = statusItem {
+            NSStatusBar.system.removeStatusItem(item)
+            statusItem = nil
+        }
+    }
+
+    /// Sends a Host -> Web message to the menu bar popover WebView.
+    func send(_ message: HostToWebMessage) {
+        guard let webView = popoverWebView else { return }
+        guard let script = try? message.javascriptDispatchSnippet() else { return }
+        webView.evaluateJavaScript(script, completionHandler: nil)
+    }
+
+    func closePopover() {
+        if popover.isShown {
+            popover.performClose(nil)
+        }
+    }
+
+    // MARK: - Setup
+
+    private func setupStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
             if let symbol = NSImage(systemSymbolName: "leaf.fill", accessibilityDescription: "DeskLive") {
@@ -64,152 +128,224 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             } else {
                 button.title = "DeskLive"
             }
-            button.toolTip = "DeskLive · 3D 生态动态壁纸"
+            button.toolTip = "DeskLive · 绿野绘卷（左键打开控制面板，右键快捷菜单）"
+            button.target = self
+            button.action = #selector(handleStatusButtonAction(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
-
-        menu.delegate = self
-        configureMenuItems()
-        item.menu = menu
         statusItem = item
-        applyStateToMenu()
     }
 
-    func updateState(_ mutate: (inout State) -> Void) {
-        mutate(&state)
-        applyStateToMenu()
+    private func setupFallbackMenu() {
+        fallbackMenu.delegate = self
+        fallbackMenu.removeAllItems()
+
+        let refreshItem = NSMenuItem(
+            title: "刷新定位",
+            action: #selector(handleRefreshLocation),
+            keyEquivalent: "r"
+        )
+        refreshItem.target = self
+
+        let quitItem = NSMenuItem(
+            title: "退出 DeskLive",
+            action: #selector(handleQuit),
+            keyEquivalent: "q"
+        )
+        quitItem.target = self
+
+        fallbackMenu.addItem(refreshItem)
+        fallbackMenu.addItem(.separator())
+        fallbackMenu.addItem(quitItem)
     }
 
-    private func configureMenuItems() {
-        menu.removeAllItems()
+    private func setupPopover() {
+        let webView = makePopoverWebView()
+        popoverWebView = webView
 
-        headerItem.isEnabled = false
-        envSummaryItem.isEnabled = false
+        let viewController = MenuBarPopoverViewController(
+            webView: webView,
+            preferredSize: Self.defaultPopoverSize
+        )
+        popover.contentViewController = viewController
+        popover.contentSize = Self.defaultPopoverSize
+        popover.behavior = .transient
+        popover.animates = true
+        popover.delegate = self
 
-        let actionItems: [NSMenuItem] = [
-            modeItem,
-            avoidanceItem,
-            debugOverlayItem,
-            rescanItem,
-            refreshLocationItem,
-            writeEnvFilesItem,
-            syncLaunchctlItem,
-            clearLaunchctlItem,
-            copyExportsItem,
-            openEnvDirItem,
-            accessibilitySettingsItem,
-            locationSettingsItem,
-            reloadSceneItem,
-            quitItem
-        ]
-        for item in actionItems {
-            item.target = self
+        // Preload lightweight menubar surface so the first click opens immediately with zero flash.
+        let url = DeskLiveBridgeContract.entryURL(for: .menubar)
+        webView.load(URLRequest(url: url))
+    }
+
+    private func makePopoverWebView() -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.setURLSchemeHandler(schemeHandler, forURLScheme: DeskLiveBridgeContract.urlScheme)
+
+        let userContentController = WKUserContentController()
+        let hostFlagScript = WKUserScript(
+            source: DeskLiveBridgeContract.documentStartInjectionScript(for: .menubar),
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        )
+        userContentController.addUserScript(hostFlagScript)
+        userContentController.add(
+            WeakScriptMessageHandler(delegate: self),
+            name: DeskLiveBridgeContract.scriptMessageHandlerName
+        )
+
+        config.userContentController = userContentController
+        config.preferences.setValue(true, forKey: "developerExtrasEnabled")
+
+        let webView = WKWebView(
+            frame: NSRect(origin: .zero, size: Self.defaultPopoverSize),
+            configuration: config
+        )
+        webView.navigationDelegate = self
+        webView.setValue(false, forKey: "drawsBackground")
+        return webView
+    }
+
+    // MARK: - Status Item Click Handling
+
+    @objc private func handleStatusButtonAction(_ sender: NSStatusBarButton) {
+        let event = NSApp.currentEvent
+        let isRightClick = event?.type == .rightMouseUp
+            || (event?.type == .leftMouseUp && (event?.modifierFlags.contains(.control) ?? false))
+
+        if isRightClick {
+            closePopover()
+            showFallbackMenu(from: sender)
+        } else {
+            togglePopover(from: sender)
+        }
+    }
+
+    private func togglePopover(from button: NSStatusBarButton) {
+        if popover.isShown {
+            popover.performClose(nil)
+            return
         }
 
-        menu.addItem(headerItem)
-        menu.addItem(envSummaryItem)
-        menu.addItem(.separator())
+        if let webView = popoverWebView, webView.url == nil {
+            webView.load(URLRequest(url: DeskLiveBridgeContract.entryURL(for: .menubar)))
+        }
 
-        menu.addItem(modeItem)
-        menu.addItem(.separator())
-
-        menu.addItem(avoidanceItem)
-        menu.addItem(debugOverlayItem)
-        menu.addItem(rescanItem)
-        menu.addItem(.separator())
-
-        menu.addItem(refreshLocationItem)
-        menu.addItem(writeEnvFilesItem)
-        menu.addItem(syncLaunchctlItem)
-        menu.addItem(clearLaunchctlItem)
-        menu.addItem(copyExportsItem)
-        menu.addItem(openEnvDirItem)
-        menu.addItem(.separator())
-
-        menu.addItem(accessibilitySettingsItem)
-        menu.addItem(locationSettingsItem)
-        menu.addItem(reloadSceneItem)
-        menu.addItem(.separator())
-
-        menu.addItem(quitItem)
+        NSApp.activate(ignoringOtherApps: true)
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        popover.contentViewController?.view.window?.makeKey()
+        startDismissMonitors()
     }
 
-    private func applyStateToMenu() {
-        let modeText = state.mode == .wallpaper ? "壁纸层（点击穿透）" : "交互层（可操作，按 Esc 返回）"
-        headerItem.title = "DeskLive · \(modeText)"
-        envSummaryItem.title = "实境：\(state.locationSummary)"
+    private func showFallbackMenu(from button: NSStatusBarButton) {
+        guard let item = statusItem else { return }
+        item.menu = fallbackMenu
+        button.performClick(nil)
+    }
 
-        modeItem.title = state.mode == .wallpaper ? "进入交互模式（操控 3D 场景）" : "返回桌面壁纸模式"
-        modeItem.state = state.mode == .interactive ? .on : .off
+    // MARK: - Popover Dismiss Monitors
 
-        avoidanceItem.title = "启用桌面自动避让（已识别 \(state.obstacleCount) 项）"
-        avoidanceItem.state = state.avoidanceEnabled ? .on : .off
+    private func startDismissMonitors() {
+        stopDismissMonitors()
 
-        debugOverlayItem.state = state.debugOverlay ? .on : .off
-        writeEnvFilesItem.state = state.writeEnvFiles ? .on : .off
-        syncLaunchctlItem.state = state.syncLaunchctl ? .on : .off
+        // Global monitor only fires for clicks delivered outside DeskLive (desktop / other apps),
+        // ensuring reliable auto-dismiss for LSUIElement/.accessory apps.
+        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown]
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.closePopover()
+            }
+        }
 
-        let axBadge = state.hasAccessibilityPermission ? "已授权" : "未授权，当前为估算模式"
-        accessibilitySettingsItem.title = "打开「辅助功能」权限设置（\(axBadge)）"
+        resignActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.closePopover()
+            }
+        }
+    }
+
+    private func stopDismissMonitors() {
+        if let monitor = globalClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            globalClickMonitor = nil
+        }
+        if let observer = resignActiveObserver {
+            NotificationCenter.default.removeObserver(observer)
+            resignActiveObserver = nil
+        }
+    }
+
+    // MARK: - NSPopoverDelegate
+
+    func popoverWillShow(_ notification: Notification) {
+        if let webView = popoverWebView, isPopoverWebViewLoaded {
+            onPopoverWillShow?(webView)
+        }
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        stopDismissMonitors()
     }
 
     // MARK: - NSMenuDelegate
 
-    func menuWillOpen(_ menu: NSMenu) {
-        applyStateToMenu()
+    func menuDidClose(_ menu: NSMenu) {
+        if menu === fallbackMenu {
+            statusItem?.menu = nil
+        }
     }
 
-    // MARK: - Actions
+    // MARK: - WKScriptMessageHandler
 
-    @objc private func handleToggleMode() {
-        onToggleMode?()
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage
+    ) {
+        guard message.name == DeskLiveBridgeContract.scriptMessageHandlerName else { return }
+        guard let parsed = WebToHostMessage.parse(body: message.body) else { return }
+        guard let sourceWebView = message.webView ?? popoverWebView else { return }
+        onWebMessage?(parsed, sourceWebView)
     }
 
-    @objc private func handleToggleAvoidance() {
-        onToggleAvoidance?()
+    // MARK: - WKNavigationDelegate
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if webView === popoverWebView {
+            isPopoverWebViewLoaded = true
+        }
+        onWebMessage?(.ready(ReadyRequest(surface: .menubar)), webView)
     }
 
-    @objc private func handleToggleDebugOverlay() {
-        onToggleDebugOverlay?()
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.allow)
+            return
+        }
+        if url.scheme == DeskLiveBridgeContract.urlScheme || url.scheme == "about" {
+            decisionHandler(.allow)
+            return
+        }
+        if navigationAction.navigationType == .linkActivated {
+            NSWorkspace.shared.open(url)
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
     }
 
-    @objc private func handleRescanDesktop() {
-        onRescanDesktop?()
-    }
+    // MARK: - Fallback Menu Actions
 
-    @objc private func handleRefreshLocationEnv() {
-        onRefreshLocationEnv?()
-    }
-
-    @objc private func handleToggleWriteEnvFiles() {
-        onToggleWriteEnvFiles?()
-    }
-
-    @objc private func handleToggleSyncLaunchctl() {
-        onToggleSyncLaunchctl?()
-    }
-
-    @objc private func handleClearLaunchctlEnv() {
-        onClearLaunchctlEnv?()
-    }
-
-    @objc private func handleCopyShellExports() {
-        onCopyShellExports?()
-    }
-
-    @objc private func handleOpenEnvDirectory() {
-        onOpenEnvDirectory?()
-    }
-
-    @objc private func handleOpenAccessibilitySettings() {
-        onOpenAccessibilitySettings?()
-    }
-
-    @objc private func handleOpenLocationSettings() {
-        onOpenLocationSettings?()
-    }
-
-    @objc private func handleReloadScene() {
-        onReloadScene?()
+    @objc private func handleRefreshLocation() {
+        onRefreshLocation?()
     }
 
     @objc private func handleQuit() {
