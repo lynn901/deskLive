@@ -1,0 +1,593 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import Foundation
+import DeskLiveCore
+
+/// Scans macOS desktop files, folders (via AXUIElement with ~/Desktop fallback),
+/// desktop widgets (via CGWindowListCopyWindowInfo), and MenuBar/Dock safe areas,
+/// emitting normalized `DesktopObstaclesPayload` updates on change.
+@MainActor
+final class DesktopObstacleDetector {
+    var ownWindowNumbersProvider: (() -> Set<UInt32>)?
+    var onObstaclesUpdated: ((String, DesktopObstaclesPayload) -> Void)?
+
+    private(set) var lastPayloadsByScreenKey: [String: DesktopObstaclesPayload] = [:]
+    private(set) var hasAccessibilityPermission: Bool = AXIsProcessTrusted()
+
+    private var pollTimer: Timer?
+    private var desktopDirSource: DispatchSourceFileSystemObject?
+    private var desktopDirFD: Int32 = -1
+    private var debounceWorkItem: DispatchWorkItem?
+    private let scanQueue = DispatchQueue(label: "com.desklive.obstacle-scan", qos: .utility)
+    private var isScanning = false
+    private let pollIntervalSeconds: TimeInterval
+
+    init(pollIntervalSeconds: TimeInterval = 2.0) {
+        self.pollIntervalSeconds = pollIntervalSeconds
+    }
+
+    deinit {
+        pollTimer?.invalidate()
+        desktopDirSource?.cancel()
+    }
+
+    func start() {
+        stop()
+        startDesktopDirectoryWatcher()
+        pollTimer = Timer.scheduledTimer(withTimeInterval: pollIntervalSeconds, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.scanNow(forceEmit: false)
+            }
+        }
+        scanNow(forceEmit: true)
+    }
+
+    func stop() {
+        pollTimer?.invalidate()
+        pollTimer = nil
+        debounceWorkItem?.cancel()
+        debounceWorkItem = nil
+        desktopDirSource?.cancel()
+        desktopDirSource = nil
+        desktopDirFD = -1
+    }
+
+    /// Triggers an immediate scan of all screens.
+    func scanNow(forceEmit: Bool = false) {
+        guard !isScanning else { return }
+        isScanning = true
+
+        let screensSnapshot = captureScreenSnapshots()
+        let ownWindows = ownWindowNumbersProvider?() ?? []
+        let currentPID = ProcessInfo.processInfo.processIdentifier
+        let desktopURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop", isDirectory: true)
+
+        scanQueue.async { [weak self] in
+            let results = Self.performScan(
+                screens: screensSnapshot,
+                ownWindowNumbers: ownWindows,
+                currentPID: currentPID,
+                desktopURL: desktopURL
+            )
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isScanning = false
+                self.handleScanResults(results, forceEmit: forceEmit)
+            }
+        }
+    }
+
+    /// Opens macOS System Settings -> Privacy & Security -> Accessibility (optionally prompting the system permission dialog).
+    static func openAccessibilitySettings(promptSystemDialog: Bool = true) {
+        if promptSystemDialog {
+            let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+            let options = [promptKey: true] as CFDictionary
+            _ = AXIsProcessTrustedWithOptions(options)
+        }
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    // MARK: - Directory Watcher
+
+    private func startDesktopDirectoryWatcher() {
+        let desktopPath = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Desktop", isDirectory: true)
+            .path
+
+        let fd = open(desktopPath, O_EVTONLY)
+        guard fd >= 0 else { return }
+        desktopDirFD = fd
+
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .delete, .rename, .extend, .attrib],
+            queue: .main
+        )
+        source.setEventHandler { [weak self] in
+            self?.scheduleDebouncedScan()
+        }
+        source.setCancelHandler { [fd] in
+            close(fd)
+        }
+        source.resume()
+        desktopDirSource = source
+    }
+
+    private func scheduleDebouncedScan() {
+        debounceWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                self?.scanNow(forceEmit: false)
+            }
+        }
+        debounceWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: item)
+    }
+
+    // MARK: - Snapshot & Diff Dispatch
+
+    private struct ScreenSnapshot: Sendable {
+        let screenKey: String
+        let cocoaFrame: ScreenRect
+        let cocoaVisibleFrame: ScreenRect
+        let quartzFrame: ScreenRect
+        let isPrimary: Bool
+    }
+
+    private func captureScreenSnapshots() -> [ScreenSnapshot] {
+        let screens = NSScreen.screens
+        guard let primary = screens.first else { return [] }
+        let primaryHeight = Double(primary.frame.height)
+
+        return screens.enumerated().map { idx, screen in
+            let frame = ScreenRect(
+                x: Double(screen.frame.origin.x),
+                y: Double(screen.frame.origin.y),
+                width: Double(screen.frame.size.width),
+                height: Double(screen.frame.size.height)
+            )
+            let visible = ScreenRect(
+                x: Double(screen.visibleFrame.origin.x),
+                y: Double(screen.visibleFrame.origin.y),
+                width: Double(screen.visibleFrame.size.width),
+                height: Double(screen.visibleFrame.size.height)
+            )
+            let quartz = ObstacleGeometry.cocoaScreenToQuartzRect(frame, primaryScreenHeight: primaryHeight)
+            return ScreenSnapshot(
+                screenKey: DesktopWindowController.screenIdentifier(for: screen),
+                cocoaFrame: frame,
+                cocoaVisibleFrame: visible,
+                quartzFrame: quartz,
+                isPrimary: idx == 0
+            )
+        }
+    }
+
+    private func handleScanResults(
+        _ results: [(screenKey: String, payload: DesktopObstaclesPayload)],
+        forceEmit: Bool
+    ) {
+        if let first = results.first {
+            hasAccessibilityPermission = first.payload.hasAccessibilityPermission
+        }
+        for (screenKey, payload) in results {
+            let previous = lastPayloadsByScreenKey[screenKey]
+            let shouldEmit: Bool
+            if forceEmit || previous == nil {
+                shouldEmit = true
+            } else if let prev = previous {
+                shouldEmit =
+                    prev.hasAccessibilityPermission != payload.hasAccessibilityPermission ||
+                    abs(prev.screenWidth - payload.screenWidth) > 1 ||
+                    abs(prev.screenHeight - payload.screenHeight) > 1 ||
+                    ObstacleGeometry.obstaclesSignificantlyChanged(
+                        previous: prev.obstacles,
+                        current: payload.obstacles
+                    )
+            } else {
+                shouldEmit = true
+            }
+
+            if shouldEmit {
+                lastPayloadsByScreenKey[screenKey] = payload
+                onObstaclesUpdated?(screenKey, payload)
+            }
+        }
+    }
+
+    // MARK: - Background Detection Implementation
+
+    private struct RawQuartzItem {
+        let kind: DesktopObstacleKind
+        let label: String?
+        let quartzRect: ScreenRect
+    }
+
+    private nonisolated static func performScan(
+        screens: [ScreenSnapshot],
+        ownWindowNumbers: Set<UInt32>,
+        currentPID: Int32,
+        desktopURL: URL
+    ) -> [(screenKey: String, payload: DesktopObstaclesPayload)] {
+        guard !screens.isEmpty else { return [] }
+
+        let hasAX = AXIsProcessTrusted()
+        let updatedAt = Int64(Date().timeIntervalSince1970 * 1000)
+
+        let finderDesktopItems: [RawQuartzItem]
+        if hasAX {
+            finderDesktopItems = scanFinderDesktopIconsAX(desktopURL: desktopURL)
+        } else {
+            finderDesktopItems = []
+        }
+
+        let fallbackDirectoryItems: [DesktopDirectoryItem]
+        if !hasAX {
+            fallbackDirectoryItems = readDesktopDirectoryItems(at: desktopURL)
+        } else {
+            fallbackDirectoryItems = []
+        }
+
+        let widgetItems = scanDesktopWidgets(
+            ownWindowNumbers: ownWindowNumbers,
+            currentPID: currentPID,
+            screens: screens
+        )
+
+        return screens.map { screen in
+            var rawObstacles: [DesktopObstacle] = []
+
+            // 1. MenuBar & Dock safe areas
+            let chromeObstacles = ObstacleGeometry.extractSystemChromeObstacles(
+                screenFrame: screen.cocoaFrame,
+                visibleFrame: screen.cocoaVisibleFrame
+            )
+            rawObstacles.append(contentsOf: chromeObstacles)
+
+            // 2. Desktop files & folders
+            if hasAX {
+                for (idx, item) in finderDesktopItems.enumerated() {
+                    if let norm = ObstacleGeometry.normalizeQuartzRect(item.quartzRect, in: screen.quartzFrame) {
+                        rawObstacles.append(DesktopObstacle(
+                            id: "desktop-ax-\(idx)",
+                            kind: item.kind,
+                            label: item.label,
+                            x: norm.x,
+                            y: norm.y,
+                            width: norm.width,
+                            height: norm.height
+                        ))
+                    }
+                }
+            } else if screen.isPrimary {
+                // Graceful fallback grid estimation on primary display when Accessibility isn't granted
+                let topInset = max(0, screen.cocoaFrame.maxY - screen.cocoaVisibleFrame.maxY)
+                let bottomInset = max(0, screen.cocoaVisibleFrame.minY - screen.cocoaFrame.minY)
+                let rightInset = max(0, screen.cocoaFrame.maxX - screen.cocoaVisibleFrame.maxX)
+                let estimated = ObstacleGeometry.estimateDesktopIconObstacles(
+                    items: fallbackDirectoryItems,
+                    screenWidth: screen.cocoaFrame.width,
+                    screenHeight: screen.cocoaFrame.height,
+                    menuBarHeight: topInset,
+                    dockBottomInset: bottomInset,
+                    dockRightInset: rightInset
+                )
+                rawObstacles.append(contentsOf: estimated)
+            }
+
+            // 3. Desktop widgets intersecting this screen
+            for (idx, widget) in widgetItems.enumerated() {
+                if let norm = ObstacleGeometry.normalizeQuartzRect(widget.quartzRect, in: screen.quartzFrame) {
+                    rawObstacles.append(DesktopObstacle(
+                        id: "widget-\(idx)",
+                        kind: .widget,
+                        label: widget.label,
+                        x: norm.x,
+                        y: norm.y,
+                        width: norm.width,
+                        height: norm.height
+                    ))
+                }
+            }
+
+            let merged = ObstacleGeometry.filterAndMergeObstacles(rawObstacles)
+            let payload = DesktopObstaclesPayload(
+                screenWidth: screen.cocoaFrame.width,
+                screenHeight: screen.cocoaFrame.height,
+                updatedAt: updatedAt,
+                hasAccessibilityPermission: hasAX,
+                obstacles: merged
+            )
+            return (screen.screenKey, payload)
+        }
+    }
+
+    // MARK: - Finder Accessibility Icon Scanner
+
+    private nonisolated static func scanFinderDesktopIconsAX(desktopURL: URL) -> [RawQuartzItem] {
+        guard let finderApp = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first else {
+            return []
+        }
+
+        let appElement = AXUIElementCreateApplication(finderApp.processIdentifier)
+        var desktopContainers: [AXUIElement] = []
+
+        // Check Finder windows & direct children for Desktop scroll area / group
+        for rootAttr in [kAXWindowsAttribute as String, kAXChildrenAttribute as String] {
+            for child in axElementArrayAttribute(appElement, attribute: rootAttr) {
+                let role = axStringAttribute(child, attribute: kAXRoleAttribute as String) ?? ""
+                let subrole = axStringAttribute(child, attribute: kAXSubroleAttribute as String) ?? ""
+                let desc = (axStringAttribute(child, attribute: kAXDescriptionAttribute as String) ?? "").lowercased()
+
+                if role == "AXDesktop"
+                    || subrole == "AXDesktopWindow"
+                    || (role == kAXScrollAreaRole as String && (desc.contains("desktop") || desc.contains("桌面")))
+                    || (role == kAXWindowRole as String && (desc.contains("desktop") || desc.contains("桌面"))) {
+                    desktopContainers.append(child)
+                }
+            }
+        }
+
+        // Fallback: if Finder hides the desktop scroll area as the last borderless AXScrollArea child
+        if desktopContainers.isEmpty {
+            for child in axElementArrayAttribute(appElement, attribute: kAXChildrenAttribute as String) {
+                let role = axStringAttribute(child, attribute: kAXRoleAttribute as String) ?? ""
+                if role == kAXScrollAreaRole as String {
+                    desktopContainers.append(child)
+                }
+            }
+        }
+
+        var collected: [RawQuartzItem] = []
+        var visitedNodes = 0
+        let maxNodes = 600
+
+        for container in desktopContainers {
+            collectDesktopIconItems(
+                from: container,
+                depth: 0,
+                maxDepth: 5,
+                visitedNodes: &visitedNodes,
+                maxNodes: maxNodes,
+                desktopURL: desktopURL,
+                out: &collected
+            )
+        }
+
+        return collected
+    }
+
+    private nonisolated static func collectDesktopIconItems(
+        from element: AXUIElement,
+        depth: Int,
+        maxDepth: Int,
+        visitedNodes: inout Int,
+        maxNodes: Int,
+        desktopURL: URL,
+        out: inout [RawQuartzItem]
+    ) {
+        guard depth <= maxDepth, visitedNodes < maxNodes else { return }
+        visitedNodes += 1
+
+        let role = axStringAttribute(element, attribute: kAXRoleAttribute as String) ?? ""
+        let children = axElementArrayAttribute(element, attribute: kAXChildrenAttribute as String)
+
+        // Desktop icons in Finder appear as AXIcon, AXGroup (inside AXScrollArea/AXGroup), or AXImage with title
+        let isCandidateIconRole =
+            role == "AXIcon"
+            || (role == kAXGroupRole as String && depth >= 1 && children.isEmpty)
+            || (role == kAXGroupRole as String && depth >= 1 && children.count <= 4)
+            || (role == kAXImageRole as String && depth >= 1)
+
+        if isCandidateIconRole, let rect = axFrame(of: element) {
+            // Typical macOS desktop icon bounds are between ~24pt and ~320pt
+            if rect.width >= 20, rect.height >= 20, rect.width <= 360, rect.height <= 360 {
+                let title = axStringAttribute(element, attribute: kAXTitleAttribute as String)
+                    ?? axStringAttribute(element, attribute: kAXDescriptionAttribute as String)
+                    ?? axStringAttribute(element, attribute: kAXValueAttribute as String)
+                let cleanTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let kind = classifyDesktopItemKind(element: element, title: cleanTitle, desktopURL: desktopURL)
+
+                out.append(RawQuartzItem(
+                    kind: kind,
+                    label: (cleanTitle?.isEmpty == false) ? cleanTitle : nil,
+                    quartzRect: rect
+                ))
+
+                // Don't descend into individual AXIcon sub-elements (image/text children) to avoid duplicates
+                if role == "AXIcon" {
+                    return
+                }
+            }
+        }
+
+        // Recurse into containers (AXDesktop, AXWindow, AXScrollArea, AXGroup)
+        let shouldRecurse =
+            depth == 0
+            || role == "AXDesktop"
+            || role == kAXWindowRole as String
+            || role == kAXScrollAreaRole as String
+            || role == kAXGroupRole as String
+            || role == "AXList"
+
+        if shouldRecurse {
+            for child in children {
+                if visitedNodes >= maxNodes { break }
+                collectDesktopIconItems(
+                    from: child,
+                    depth: depth + 1,
+                    maxDepth: maxDepth,
+                    visitedNodes: &visitedNodes,
+                    maxNodes: maxNodes,
+                    desktopURL: desktopURL,
+                    out: &out
+                )
+            }
+        }
+    }
+
+    private nonisolated static func classifyDesktopItemKind(
+        element: AXUIElement,
+        title: String?,
+        desktopURL: URL
+    ) -> DesktopObstacleKind {
+        // 1. Try kAXURLAttribute
+        var urlRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXURLAttribute as CFString, &urlRef) == .success {
+            if let url = urlRef as? URL {
+                var isDir: ObjCBool = false
+                if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) {
+                    return isDir.boolValue ? .folder : .file
+                }
+            }
+        }
+
+        // 2. Check ~/Desktop/<title>
+        if let title, !title.isEmpty {
+            let candidate = desktopURL.appendingPathComponent(title)
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: candidate.path, isDirectory: &isDir) {
+                return isDir.boolValue ? .folder : .file
+            }
+        }
+
+        // 3. Check subrole / role description hints
+        let roleDesc = (axStringAttribute(element, attribute: kAXRoleDescriptionAttribute as String) ?? "").lowercased()
+        if roleDesc.contains("folder") || roleDesc.contains("文件夹") || roleDesc.contains("disk") || roleDesc.contains("volume") {
+            return .folder
+        }
+        return .file
+    }
+
+    private nonisolated static func axStringAttribute(_ element: AXUIElement, attribute: String) -> String? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else {
+            return nil
+        }
+        return value as? String
+    }
+
+    private nonisolated static func axElementArrayAttribute(_ element: AXUIElement, attribute: String) -> [AXUIElement] {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success,
+              let array = value as? [AXUIElement] else {
+            return []
+        }
+        return array
+    }
+
+    private nonisolated static func axFrame(of element: AXUIElement) -> ScreenRect? {
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posRef) == .success,
+              AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let posVal = posRef,
+              let sizeVal = sizeRef,
+              CFGetTypeID(posVal) == AXValueGetTypeID(),
+              CFGetTypeID(sizeVal) == AXValueGetTypeID() else {
+            return nil
+        }
+
+        var point = CGPoint.zero
+        var size = CGSize.zero
+        let okPos = AXValueGetValue(posVal as! AXValue, .cgPoint, &point)
+        let okSize = AXValueGetValue(sizeVal as! AXValue, .cgSize, &size)
+        guard okPos, okSize, size.width > 0, size.height > 0 else { return nil }
+
+        return ScreenRect(
+            x: Double(point.x),
+            y: Double(point.y),
+            width: Double(size.width),
+            height: Double(size.height)
+        )
+    }
+
+    // MARK: - ~/Desktop Fallback Directory Reader
+
+    private nonisolated static func readDesktopDirectoryItems(at desktopURL: URL) -> [DesktopDirectoryItem] {
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: desktopURL,
+            includingPropertiesForKeys: [.isDirectoryKey, .isHiddenKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+
+        return urls.compactMap { url in
+            let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isHiddenKey])
+            if values?.isHidden == true { return nil }
+            let name = url.lastPathComponent
+            guard !name.hasPrefix(".") else { return nil }
+            return DesktopDirectoryItem(
+                name: name,
+                isDirectory: values?.isDirectory ?? false
+            )
+        }
+    }
+
+    // MARK: - Desktop Widget Detection (CGWindowListCopyWindowInfo)
+
+    private nonisolated static func scanDesktopWidgets(
+        ownWindowNumbers: Set<UInt32>,
+        currentPID: Int32,
+        screens: [ScreenSnapshot]
+    ) -> [RawQuartzItem] {
+        guard let rawList = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+
+        var widgets: [RawQuartzItem] = []
+
+        for info in rawList {
+            let ownerPID = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
+            let windowNumber = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value ?? 0
+            let ownerName = (info[kCGWindowOwnerName as String] as? String) ?? ""
+            let windowName = (info[kCGWindowName as String] as? String) ?? ""
+            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+
+            guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary else { continue }
+            var cgRect = CGRect.zero
+            guard CGRectMakeWithDictionaryRepresentation(boundsDict, &cgRect) else { continue }
+            let rect = ScreenRect(
+                x: Double(cgRect.origin.x),
+                y: Double(cgRect.origin.y),
+                width: Double(cgRect.size.width),
+                height: Double(cgRect.size.height)
+            )
+
+            // Match against the screen containing the widget's center
+            let centerX = rect.x + rect.width * 0.5
+            let centerY = rect.y + rect.height * 0.5
+            let matchingScreen = screens.first { s in
+                centerX >= s.quartzFrame.minX && centerX <= s.quartzFrame.maxX
+                && centerY >= s.quartzFrame.minY && centerY <= s.quartzFrame.maxY
+            } ?? screens.first
+
+            guard let screenQuartz = matchingScreen?.quartzFrame else { continue }
+
+            let isWidget = ObstacleGeometry.isDesktopWidgetWindow(
+                ownerName: ownerName,
+                windowName: windowName,
+                ownerPID: ownerPID,
+                currentPID: currentPID,
+                windowNumber: windowNumber,
+                ownWindowNumbers: ownWindowNumbers,
+                layer: layer,
+                alpha: alpha,
+                bounds: rect,
+                screenQuartzFrame: screenQuartz
+            )
+
+            if isWidget {
+                let label = !windowName.isEmpty ? windowName : (!ownerName.isEmpty ? ownerName : "Widget")
+                widgets.append(RawQuartzItem(kind: .widget, label: label, quartzRect: rect))
+            }
+        }
+
+        return widgets
+    }
+}
