@@ -1,0 +1,92 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-display: 'Noto Serif SC', 'Lora', Georgia, serif;
+    --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+  }
+
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    font-family: var(--font-sans);
+    background-color: #FAF8EC;
+    color: #1E2B22;
+  }
+}
+
+.font-storybook {
+  font-family: var(--font-display);
+}
+
+/* Custom subtle range slider styled like ink on cream paper */
+input[type='range'].ink-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type='range'].ink-slider::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 9999px;
+  background: rgba(30, 43, 34, 0.18);
+}
+
+input[type='range'].ink-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  margin-top: -5px;
+  border-radius: 9999px;
+  background: #3D6940;
+  border: 2px solid #FAF8EC;
+  box-shadow: 0 0 0 1.5px #1E2B22;
+  transition: transform 0.15s ease;
+}
+
+input[type='range'].ink-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.15);
+}
+
+input[type='range'].ink-slider::-moz-range-track {
+  height: 4px;
+  border-radius: 9999px;
+  background: rgba(30, 43, 34, 0.18);
+}
+
+input[type='range'].ink-slider::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: #3D6940;
+  border: 2px solid #FAF8EC;
+  box-shadow: 0 0 0 1.5px #1E2B22;
+}
+
+/* Night-mode slider contrast on midnight-ink dock */
+[data-time-of-day='night'] input[type='range'].ink-slider::-webkit-slider-runnable-track {
+  background: rgba(206, 224, 238, 0.28);
+}
+
+[data-time-of-day='night'] input[type='range'].ink-slider::-webkit-slider-thumb {
+  background: #87B98C;
+  border: 2px solid #152230;
+  box-shadow: 0 0 0 1.5px #E8DFC3;
+}
+
+[data-time-of-day='night'] input[type='range'].ink-slider::-moz-range-track {
+  background: rgba(206, 224, 238, 0.28);
+}
+
+[data-time-of-day='night'] input[type='range'].ink-slider::-moz-range-thumb {
+  background: #87B98C;
+  border: 2px solid #152230;
+  box-shadow: 0 0 0 1.5px #E8DFC3;
+}

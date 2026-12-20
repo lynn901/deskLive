@@ -1,0 +1,6 @@
+{
+  "name": "绿野绘卷 · 3D 互动绘本山谷",
+  "description": "以手绘水彩与细墨线绘本风格打造的 Three.js 3D 互动山谷场景，融合实时物理引擎与多层次自然粒子特效。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
