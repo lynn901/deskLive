@@ -32,6 +32,8 @@ final class LocationWeatherEnvManager: NSObject, CLLocationManagerDelegate {
     private var locationTimeoutTask: Task<Void, Never>?
     private var refreshTimer: Timer?
     private var activeRefreshTask: Task<Void, Never>?
+    private var isRefreshing: Bool = false
+    private var refreshGeneration: UInt64 = 0
     private var manualLocation: ResolvedLocation?
 
     private(set) var writeEnvFiles: Bool
@@ -96,16 +98,33 @@ final class LocationWeatherEnvManager: NSObject, CLLocationManagerDelegate {
     func stop() {
         refreshTimer?.invalidate()
         refreshTimer = nil
+        refreshGeneration &+= 1
         activeRefreshTask?.cancel()
         activeRefreshTask = nil
+        isRefreshing = false
+    }
+
+    /// Triggers an initial refresh only when no payload exists yet and no refresh is already in flight.
+    func refreshIfNeeded() {
+        guard latestPayload == nil, !isRefreshing else { return }
+        refresh(clearManualOverride: false)
     }
 
     func refresh(clearManualOverride: Bool) {
         if clearManualOverride {
             manualLocation = nil
         }
+        refreshGeneration &+= 1
+        let generation = refreshGeneration
         activeRefreshTask?.cancel()
+        isRefreshing = true
         activeRefreshTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.refreshGeneration == generation {
+                    self.isRefreshing = false
+                    self.activeRefreshTask = nil
+                }
+            }
             await self?.performFullRefresh()
         }
     }

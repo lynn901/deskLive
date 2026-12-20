@@ -174,7 +174,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let envPayload = envManager.latestPayload {
                 windowController.broadcast(.desktopEnv(envPayload))
             } else {
-                envManager.refresh(clearManualOverride: false)
+                envManager.refreshIfNeeded()
             }
 
         case .requestRefreshLocation:
