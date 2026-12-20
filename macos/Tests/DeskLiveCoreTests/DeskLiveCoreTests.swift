@@ -1,0 +1,436 @@
+import Foundation
+import XCTest
+@testable import DeskLiveCore
+
+final class DeskLiveCoreTests: XCTestCase {
+
+    // MARK: - Coordinate Normalization & Screen Transforms
+
+    func testNormalizeQuartzRectAndClipping() {
+        let screen = ScreenRect(x: 0, y: 0, width: 1600, height: 1000)
+
+        // Normal rect inside primary screen
+        let icon = ScreenRect(x: 1440, y: 100, width: 80, height: 100)
+        let norm = ObstacleGeometry.normalizeQuartzRect(icon, in: screen)
+        XCTAssertNotNil(norm)
+        XCTAssertEqual(norm!.x, 0.9, accuracy: 0.0001)
+        XCTAssertEqual(norm!.y, 0.1, accuracy: 0.0001)
+        XCTAssertEqual(norm!.width, 0.05, accuracy: 0.0001)
+        XCTAssertEqual(norm!.height, 0.1, accuracy: 0.0001)
+
+        // Partially off-screen rect clips cleanly to [0, 1]
+        let partial = ScreenRect(x: -50, y: 950, width: 150, height: 100)
+        let normPartial = ObstacleGeometry.normalizeQuartzRect(partial, in: screen)
+        XCTAssertNotNil(normPartial)
+        XCTAssertEqual(normPartial!.x, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(normPartial!.y, 0.95, accuracy: 0.0001)
+        XCTAssertEqual(normPartial!.width, 0.0625, accuracy: 0.0001)
+        XCTAssertEqual(normPartial!.height, 0.05, accuracy: 0.0001)
+
+        // Completely outside screen returns nil
+        let outside = ScreenRect(x: 1800, y: 100, width: 80, height: 80)
+        XCTAssertNil(ObstacleGeometry.normalizeQuartzRect(outside, in: screen))
+
+        // Invalid NaN / zero area returns nil
+        let invalid = ScreenRect(x: .nan, y: 10, width: 50, height: 50)
+        XCTAssertNil(ObstacleGeometry.normalizeQuartzRect(invalid, in: screen))
+    }
+
+    func testNormalizeCocoaRectConvertsBottomOriginToTopOrigin() {
+        let screen = ScreenRect(x: 0, y: 0, width: 1000, height: 800)
+
+        // MenuBar in Cocoa sits at top: y=772, height=28 -> normalized y=0.0, height=0.035
+        let menuBar = ScreenRect(x: 0, y: 772, width: 1000, height: 28)
+        let normTop = ObstacleGeometry.normalizeCocoaRect(menuBar, in: screen)
+        XCTAssertNotNil(normTop)
+        XCTAssertEqual(normTop!.x, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(normTop!.y, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(normTop!.width, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(normTop!.height, 0.035, accuracy: 0.0001)
+
+        // Dock in Cocoa sits at bottom: y=0, height=80 -> normalized y=0.9, height=0.1
+        let dock = ScreenRect(x: 0, y: 0, width: 1000, height: 80)
+        let normBottom = ObstacleGeometry.normalizeCocoaRect(dock, in: screen)
+        XCTAssertNotNil(normBottom)
+        XCTAssertEqual(normBottom!.y, 0.9, accuracy: 0.0001)
+        XCTAssertEqual(normBottom!.height, 0.1, accuracy: 0.0001)
+    }
+
+    func testCocoaScreenToQuartzRectSecondaryDisplay() {
+        // Primary display: 1920x1080 at (0,0)
+        // Secondary display above primary in Cocoa: (0, 1080, 1920, 1080) -> Quartz y = 1080 - (1080 + 1080) = -1080
+        let upperCocoa = ScreenRect(x: 0, y: 1080, width: 1920, height: 1080)
+        let upperQuartz = ObstacleGeometry.cocoaScreenToQuartzRect(upperCocoa, primaryScreenHeight: 1080)
+        XCTAssertEqual(upperQuartz.x, 0)
+        XCTAssertEqual(upperQuartz.y, -1080)
+        XCTAssertEqual(upperQuartz.width, 1920)
+        XCTAssertEqual(upperQuartz.height, 1080)
+    }
+
+    func testExtractSystemChromeObstacles() {
+        let frame = ScreenRect(x: 0, y: 0, width: 1728, height: 1117)
+        // Top menubar 37pt, bottom dock 70pt
+        let visible = ScreenRect(x: 0, y: 70, width: 1728, height: 1117 - 37 - 70)
+        let chrome = ObstacleGeometry.extractSystemChromeObstacles(screenFrame: frame, visibleFrame: visible)
+
+        XCTAssertEqual(chrome.count, 2)
+        let menubar = chrome.first { $0.kind == .menubar }
+        let dock = chrome.first { $0.kind == .dock }
+        XCTAssertNotNil(menubar)
+        XCTAssertNotNil(dock)
+        XCTAssertEqual(menubar!.y, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(menubar!.height, 37.0 / 1117.0, accuracy: 0.001)
+        XCTAssertEqual(dock!.y + dock!.height, 1.0, accuracy: 0.001)
+        XCTAssertEqual(dock!.height, 70.0 / 1117.0, accuracy: 0.001)
+    }
+
+    // MARK: - Fallback Icon Estimation, Filtering & Merging
+
+    func testEstimateDesktopIconObstaclesSkipsHiddenAndOrdersTopRight() {
+        let items: [DesktopDirectoryItem] = [
+            DesktopDirectoryItem(name: ".DS_Store", isDirectory: false),
+            DesktopDirectoryItem(name: ".localized", isDirectory: false),
+            DesktopDirectoryItem(name: "Projects", isDirectory: true),
+            DesktopDirectoryItem(name: "Notes.md", isDirectory: false)
+        ]
+
+        let estimated = ObstacleGeometry.estimateDesktopIconObstacles(
+            items: items,
+            screenWidth: 1600,
+            screenHeight: 1000,
+            menuBarHeight: 30,
+            dockBottomInset: 70
+        )
+
+        XCTAssertEqual(estimated.count, 2)
+        // Alphabetical order: Notes.md (row 0), Projects (row 1)
+        XCTAssertEqual(estimated[0].kind, .file)
+        XCTAssertEqual(estimated[0].label, "Notes.md")
+        XCTAssertEqual(estimated[1].kind, .folder)
+        XCTAssertEqual(estimated[1].label, "Projects")
+
+        // Both sit on the right side of the screen, second below first
+        XCTAssertGreaterThan(estimated[0].x, 0.85)
+        XCTAssertEqual(estimated[0].x, estimated[1].x, accuracy: 0.0001)
+        XCTAssertLessThan(estimated[0].y, estimated[1].y)
+    }
+
+    func testFilterAndMergeObstaclesRemovesBackdropsAndDuplicates() {
+        let raw: [DesktopObstacle] = [
+            // Full-screen wallpaper noise -> must be dropped
+            DesktopObstacle(id: "bg", kind: .window, label: "Wallpaper", x: 0, y: 0, width: 1.0, height: 1.0),
+            // Duplicate AXIcon & nested AXImage -> must merge into 1, preferring labeled item
+            DesktopObstacle(id: "icon-1", kind: .file, label: nil, x: 0.85, y: 0.10, width: 0.06, height: 0.09),
+            DesktopObstacle(id: "icon-1-dup", kind: .file, label: "Report.pdf", x: 0.851, y: 0.101, width: 0.059, height: 0.089),
+            // NaN obstacle -> must be dropped
+            DesktopObstacle(id: "bad", kind: .widget, label: "Broken", x: .nan, y: 0.2, width: 0.1, height: 0.1),
+            // MenuBar (wide but thin) -> must be preserved
+            DesktopObstacle(id: "mb", kind: .menubar, label: "Menu Bar", x: 0, y: 0, width: 1.0, height: 0.03)
+        ]
+
+        let merged = ObstacleGeometry.filterAndMergeObstacles(raw)
+        XCTAssertEqual(merged.count, 2)
+        XCTAssertEqual(merged[0].kind, .menubar)
+        XCTAssertEqual(merged[1].kind, .file)
+        XCTAssertEqual(merged[1].label, "Report.pdf")
+    }
+
+    func testObstaclesSignificantlyChanged() {
+        let a = [DesktopObstacle(id: "1", kind: .widget, label: "Clock", x: 0.1, y: 0.1, width: 0.2, height: 0.2)]
+        let jittered = [DesktopObstacle(id: "1", kind: .widget, label: "Clock", x: 0.101, y: 0.101, width: 0.2, height: 0.2)]
+        let moved = [DesktopObstacle(id: "1", kind: .widget, label: "Clock", x: 0.25, y: 0.1, width: 0.2, height: 0.2)]
+
+        XCTAssertFalse(ObstacleGeometry.obstaclesSignificantlyChanged(previous: a, current: jittered, epsilon: 0.003))
+        XCTAssertTrue(ObstacleGeometry.obstaclesSignificantlyChanged(previous: a, current: moved, epsilon: 0.003))
+    }
+
+    func testIsDesktopWidgetWindowFiltersSelfAndWallpaper() {
+        let screen = ScreenRect(x: 0, y: 0, width: 1728, height: 1117)
+        let widgetBounds = ScreenRect(x: 40, y: 60, width: 320, height: 170)
+
+        // Genuine macOS NotificationCenter desktop widget -> true
+        XCTAssertTrue(ObstacleGeometry.isDesktopWidgetWindow(
+            ownerName: "NotificationCenter",
+            windowName: "Weather Widget",
+            ownerPID: 555,
+            currentPID: 999,
+            windowNumber: 1234,
+            ownWindowNumbers: [8888],
+            layer: -2147483623,
+            alpha: 1.0,
+            bounds: widgetBounds,
+            screenQuartzFrame: screen
+        ))
+
+        // Own app window (same PID) -> false
+        XCTAssertFalse(ObstacleGeometry.isDesktopWidgetWindow(
+            ownerName: "DeskLiveApp",
+            windowName: "",
+            ownerPID: 999,
+            currentPID: 999,
+            windowNumber: 8888,
+            ownWindowNumbers: [8888],
+            layer: -2147483624,
+            alpha: 1.0,
+            bounds: widgetBounds,
+            screenQuartzFrame: screen
+        ))
+
+        // Fullscreen Wallpaper -> false
+        XCTAssertFalse(ObstacleGeometry.isDesktopWidgetWindow(
+            ownerName: "WallpaperImageExtension",
+            windowName: "Wallpaper",
+            ownerPID: 321,
+            currentPID: 999,
+            windowNumber: 4321,
+            ownWindowNumbers: [8888],
+            layer: -2147483625,
+            alpha: 1.0,
+            bounds: screen,
+            screenQuartzFrame: screen
+        ))
+    }
+
+    // MARK: - WMO Weather Mapping, Seasons, Lunar Phase & Terrain
+
+    func testWmoWeatherCategoryMapping() {
+        let sunny = WeatherSnapshot(weatherCode: 0, temperatureC: 24, cloudCoverPct: 10, precipitationMm: 0, rainMm: 0, snowfallCm: 0, windSpeedKmh: 6, windDirectionFromDeg: 180, isDay: true)
+        XCTAssertEqual(EnvironmentEngine.mapWmoWeatherCategory(sunny), .sunny)
+
+        let cloudy = WeatherSnapshot(weatherCode: 3, temperatureC: 19, cloudCoverPct: 88, precipitationMm: 0, rainMm: 0, snowfallCm: 0, windSpeedKmh: 12, windDirectionFromDeg: 90, isDay: true)
+        XCTAssertEqual(EnvironmentEngine.mapWmoWeatherCategory(cloudy), .cloudy)
+
+        let fog = WeatherSnapshot(weatherCode: 45, temperatureC: 11, cloudCoverPct: 40, precipitationMm: 0, rainMm: 0, snowfallCm: 0, windSpeedKmh: 4, windDirectionFromDeg: 45, isDay: true)
+        XCTAssertEqual(EnvironmentEngine.mapWmoWeatherCategory(fog), .fog)
+
+        let rain = WeatherSnapshot(weatherCode: 63, temperatureC: 14, cloudCoverPct: 92, precipitationMm: 3.5, rainMm: 3.5, snowfallCm: 0, windSpeedKmh: 18, windDirectionFromDeg: 220, isDay: true)
+        XCTAssertEqual(EnvironmentEngine.mapWmoWeatherCategory(rain), .rain)
+
+        let storm = WeatherSnapshot(weatherCode: 95, temperatureC: 22, cloudCoverPct: 95, precipitationMm: 12.0, rainMm: 12.0, snowfallCm: 0, windSpeedKmh: 38, windDirectionFromDeg: 270, isDay: false)
+        XCTAssertEqual(EnvironmentEngine.mapWmoWeatherCategory(storm), .rain)
+
+        let snow = WeatherSnapshot(weatherCode: 73, temperatureC: -3, cloudCoverPct: 85, precipitationMm: 1.2, rainMm: 0, snowfallCm: 1.5, windSpeedKmh: 15, windDirectionFromDeg: 0, isDay: true)
+        XCTAssertEqual(EnvironmentEngine.mapWmoWeatherCategory(snow), .snow)
+    }
+
+    func testSeasonNorthernAndSouthernHemisphere() {
+        let iso = ISO8601DateFormatter()
+        let julyDate = iso.date(from: "2026-07-15T12:00:00Z")!
+        let janDate = iso.date(from: "2026-01-15T12:00:00Z")!
+
+        // Beijing (Northern Hemisphere): July = summer, Jan = winter
+        XCTAssertEqual(EnvironmentEngine.computeSeason(date: julyDate, latitude: 39.9, utcOffsetSeconds: 28800), .summer)
+        XCTAssertEqual(EnvironmentEngine.computeSeason(date: janDate, latitude: 39.9, utcOffsetSeconds: 28800), .winter)
+
+        // Sydney (Southern Hemisphere): July = winter, Jan = summer
+        XCTAssertEqual(EnvironmentEngine.computeSeason(date: julyDate, latitude: -33.86, utcOffsetSeconds: 36000), .winter)
+        XCTAssertEqual(EnvironmentEngine.computeSeason(date: janDate, latitude: -33.86, utcOffsetSeconds: 36000), .summer)
+    }
+
+    func testTerrainPresetRecommendation() {
+        XCTAssertEqual(EnvironmentEngine.recommendTerrainPreset(latitude: 29.65, elevationM: 3650), .highland) // Lhasa
+        XCTAssertEqual(EnvironmentEngine.recommendTerrainPreset(latitude: 31.23, elevationM: 12), .plains)     // Shanghai
+        XCTAssertEqual(EnvironmentEngine.recommendTerrainPreset(latitude: 30.65, elevationM: 500), .valley)    // Chengdu
+        XCTAssertEqual(EnvironmentEngine.recommendTerrainPreset(latitude: 64.14, elevationM: nil), .highland)  // Reykjavik fallback
+    }
+
+    func testBuildEnvVariablesContainsAll17ContractKeys() {
+        let weather = WeatherSnapshot(
+            weatherCode: 61,
+            temperatureC: 16.4,
+            cloudCoverPct: 75,
+            precipitationMm: 1.25,
+            rainMm: 1.25,
+            snowfallCm: 0,
+            windSpeedKmh: 14.3,
+            windDirectionFromDeg: 215,
+            isDay: true
+        )
+        let vars = EnvironmentEngine.buildEnvVariables(
+            locationName: "杭州",
+            regionLabel: "中国",
+            latitude: 30.2741,
+            longitude: 120.1551,
+            elevationM: 19.0,
+            utcOffsetSeconds: 28800,
+            timezone: "Asia/Shanghai",
+            weather: weather,
+            observedAt: ISO8601DateFormatter().date(from: "2026-04-12T04:00:00Z")!
+        )
+
+        XCTAssertEqual(DeskLiveEnvKeys.allKeys.count, 17)
+        for key in DeskLiveEnvKeys.allKeys {
+            XCTAssertNotNil(vars[key], "Missing required key: \(key)")
+        }
+
+        XCTAssertEqual(vars["DESKLIVE_LOCATION"], "杭州")
+        XCTAssertEqual(vars["DESKLIVE_REGION"], "中国")
+        XCTAssertEqual(vars["DESKLIVE_LAT"], "30.2741")
+        XCTAssertEqual(vars["DESKLIVE_LON"], "120.1551")
+        XCTAssertEqual(vars["DESKLIVE_ELEVATION_M"], "19.0")
+        XCTAssertEqual(vars["DESKLIVE_TIMEZONE"], "Asia/Shanghai")
+        XCTAssertEqual(vars["DESKLIVE_WEATHER"], "rain")
+        XCTAssertEqual(vars["DESKLIVE_WEATHER_CODE"], "61")
+        XCTAssertEqual(vars["DESKLIVE_TEMP_C"], "16.4")
+        XCTAssertEqual(vars["DESKLIVE_CLOUD_PCT"], "75")
+        XCTAssertEqual(vars["DESKLIVE_PRECIP_MM"], "1.25")
+        XCTAssertEqual(vars["DESKLIVE_WIND_KMH"], "14.3")
+        XCTAssertEqual(vars["DESKLIVE_WIND_DIR_DEG"], "215")
+        XCTAssertEqual(vars["DESKLIVE_IS_DAY"], "1")
+        XCTAssertEqual(vars["DESKLIVE_SEASON"], "spring")
+        XCTAssertEqual(vars["DESKLIVE_TERRAIN_PRESET"], "plains")
+
+        if let moonStr = vars["DESKLIVE_MOON_PHASE"], let moon = Double(moonStr) {
+            XCTAssertGreaterThanOrEqual(moon, 0.0)
+            XCTAssertLessThanOrEqual(moon, 1.0)
+        } else {
+            XCTFail("DESKLIVE_MOON_PHASE should be parseable Double")
+        }
+    }
+
+    // MARK: - Shell Escaping & Env File Serialization
+
+    func testShellQuotePOSIXPreventsCommandInjection() {
+        let hostile = "O'Brien $(rm -rf /) `whoami`; echo \"hi\"\nline2\0"
+        let quoted = EnvFileSerializer.shellQuotePOSIX(hostile)
+
+        // Must be single-quoted, with internal single quote safely escaped as '\''
+        XCTAssertTrue(quoted.hasPrefix("'"))
+        XCTAssertTrue(quoted.hasSuffix("'"))
+        XCTAssertTrue(quoted.contains("'\\''"))
+        XCTAssertFalse(quoted.contains("\n"))
+        XCTAssertFalse(quoted.contains("\0"))
+        XCTAssertEqual(quoted, "'O'\\''Brien $(rm -rf /) `whoami`; echo \"hi\" line2'")
+    }
+
+    func testWriteEnvFilesProducesValidShellAndJSON() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("desklive-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let envVars: [String: String] = [
+            "DESKLIVE_LOCATION": "San Francisco's Bay $(id)",
+            "DESKLIVE_WEATHER": "fog",
+            "DESKLIVE_TEMP_C": "13.5",
+            "bad-key;rm": "should-be-ignored"
+        ]
+        let metadata = EnvFileMetadata(
+            locationName: "San Francisco",
+            regionLabel: "United States",
+            latitude: 37.7749,
+            longitude: -122.4194,
+            elevationM: 16,
+            timezone: "America/Los_Angeles",
+            source: .gps,
+            generatedAt: "2026-04-12T04:00:00Z"
+        )
+
+        let (shURL, jsonURL) = try EnvFileSerializer.writeEnvFiles(
+            envVars: envVars,
+            metadata: metadata,
+            directoryURL: tempDir
+        )
+
+        let shText = try String(contentsOf: shURL, encoding: .utf8)
+        XCTAssertTrue(shText.contains("export DESKLIVE_LOCATION='San Francisco'\\''s Bay $(id)'"))
+        XCTAssertTrue(shText.contains("export DESKLIVE_WEATHER='fog'"))
+        XCTAssertFalse(shText.contains("bad-key"))
+
+        let jsonData = try Data(contentsOf: jsonURL)
+        let decoded = try JSONDecoder().decode(EnvFileJSONDocument.self, from: jsonData)
+        XCTAssertEqual(decoded.metadata.locationName, "San Francisco")
+        XCTAssertEqual(decoded.envVars["DESKLIVE_WEATHER"], "fog")
+        XCTAssertNil(decoded.envVars["bad-key;rm"])
+    }
+
+    // MARK: - Bridge Contract & Local Asset Resolver
+
+    func testWebToHostMessageParsingAll7Types() {
+        XCTAssertEqual(WebToHostMessage.parse(body: ["type": "ready"]), .ready)
+        XCTAssertEqual(WebToHostMessage.parse(body: ["type": "request-refresh-location"]), .requestRefreshLocation)
+        XCTAssertEqual(
+            WebToHostMessage.parse(body: [
+                "type": "select-location",
+                "payload": ["name": "东京", "regionLabel": "日本", "latitude": 35.6762, "longitude": 139.6503]
+            ]),
+            .selectLocation(SelectLocationRequest(name: "东京", regionLabel: "日本", latitude: 35.6762, longitude: 139.6503))
+        )
+        XCTAssertEqual(
+            WebToHostMessage.parse(body: [
+                "type": "update-env-sync",
+                "payload": ["writeEnvFiles": true, "syncLaunchctl": false, "applyTerrainPreset": true]
+            ]),
+            .updateEnvSync(UpdateEnvSyncRequest(writeEnvFiles: true, syncLaunchctl: false, applyTerrainPreset: true))
+        )
+        XCTAssertEqual(
+            WebToHostMessage.parse(body: [
+                "type": "update-avoidance",
+                "payload": ["enabled": true, "debugOverlay": true]
+            ]),
+            .updateAvoidance(UpdateAvoidanceRequest(enabled: true, debugOverlay: true))
+        )
+        XCTAssertEqual(
+            WebToHostMessage.parse(body: ["type": "set-mode", "payload": ["mode": "interactive"]]),
+            .setMode(.interactive)
+        )
+        XCTAssertEqual(
+            WebToHostMessage.parse(body: ["type": "open-permission-settings", "payload": ["kind": "accessibility"]]),
+            .openPermissionSettings(.accessibility)
+        )
+    }
+
+    func testHostToWebJavascriptDispatchSnippet() throws {
+        let msg = HostToWebMessage.desktopMode(
+            DesktopModePayload(mode: .wallpaper, avoidanceEnabled: true, debugOverlay: false)
+        )
+        let js = try msg.javascriptDispatchSnippet()
+        XCTAssertTrue(js.contains("window.__DESKLIVE_RECEIVE__"))
+        XCTAssertTrue(js.contains("\"type\":\"desktop-mode\""))
+        XCTAssertTrue(js.contains("\"mode\":\"wallpaper\""))
+        XCTAssertTrue(js.contains("\"avoidanceEnabled\":true"))
+        XCTAssertTrue(js.contains("\"debugOverlay\":false"))
+    }
+
+    func testLocalAssetResolverSpaFallbackAndTraversalGuard() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("desklive-web-\(UUID().uuidString)", isDirectory: true)
+        let assetsDir = root.appendingPathComponent("assets", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        try FileManager.default.createDirectory(at: assetsDir, withIntermediateDirectories: true)
+        let indexFile = root.appendingPathComponent("index.html")
+        let jsFile = assetsDir.appendingPathComponent("app.js")
+        try "<html></html>".write(to: indexFile, atomically: true, encoding: .utf8)
+        try "console.log(1);".write(to: jsFile, atomically: true, encoding: .utf8)
+
+        // Root path -> index.html
+        if case .file(let url, let mime) = LocalAssetResolver.resolveAsset(urlPath: "/", in: root) {
+            XCTAssertEqual(url.lastPathComponent, "index.html")
+            XCTAssertEqual(mime, "text/html; charset=utf-8")
+        } else {
+            XCTFail("Expected index.html for root path")
+        }
+
+        // Static JS asset
+        if case .file(let url, let mime) = LocalAssetResolver.resolveAsset(urlPath: "/assets/app.js", in: root) {
+            XCTAssertEqual(url.lastPathComponent, "app.js")
+            XCTAssertEqual(mime, "application/javascript; charset=utf-8")
+        } else {
+            XCTFail("Expected app.js")
+        }
+
+        // SPA client route -> fallback to index.html
+        if case .file(let url, let mime) = LocalAssetResolver.resolveAsset(urlPath: "/valley/settings", in: root) {
+            XCTAssertEqual(url.lastPathComponent, "index.html")
+            XCTAssertEqual(mime, "text/html; charset=utf-8")
+        } else {
+            XCTFail("Expected SPA fallback to index.html")
+        }
+
+        // Missing static file with extension -> notFound
+        XCTAssertEqual(LocalAssetResolver.resolveAsset(urlPath: "/assets/missing.png", in: root), .notFound)
+
+        // Path traversal attempt -> notFound
+        XCTAssertEqual(LocalAssetResolver.resolveAsset(urlPath: "/../../etc/passwd", in: root), .notFound)
+    }
+}

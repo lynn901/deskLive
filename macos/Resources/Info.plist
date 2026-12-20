@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>zh_CN</string>
+    <key>CFBundleDisplayName</key>
+    <string>DeskLive</string>
+    <key>CFBundleExecutable</key>
+    <string>DeskLiveApp</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.desklive.app</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>DeskLive</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.utilities</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSPrincipalClass</key>
+    <string>NSApplication</string>
+    <key>NSLocationUsageDescription</key>
+    <string>DeskLive 使用您的当前位置获取实时天气、太阳与月相方位及海拔信息，以驱动 3D 绘本山谷并生成 DESKLIVE_* 环境变量。</string>
+    <key>NSLocationWhenInUseUsageDescription</key>
+    <string>DeskLive 使用您的当前位置获取实时天气、太阳与月相方位及海拔信息，以驱动 3D 绘本山谷并生成 DESKLIVE_* 环境变量。</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>DeskLive 可读取 Finder 桌面图标布局以实现 3D 场景对桌面文件与文件夹的自动避让。</string>
+    <key>NSSupportsAutomaticGraphicsSwitching</key>
+    <true/>
+</dict>
+</plist>
