@@ -20,6 +20,7 @@ import {
   Mountain,
   Trees,
   Maximize2,
+  Move,
 } from 'lucide-react';
 import type { ForestEnvironmentConfig } from '../scene/realEnvLogic';
 import type { GeoLocationChoice } from '../services/localEnvironmentService';
@@ -50,6 +51,8 @@ interface ControlDockProps {
   onToggleCollapse: () => void;
   windSweepEnabled: boolean;
   onWindSweepToggle: () => void;
+  explorePanMode: boolean;
+  onExplorePanToggle: () => void;
   windStrength: number;
   onWindStrengthChange: (value: number) => void;
   windDirectionDeg: number;
@@ -180,6 +183,8 @@ export function ControlDock({
   onToggleCollapse,
   windSweepEnabled,
   onWindSweepToggle,
+  explorePanMode,
+  onExplorePanToggle,
   windStrength,
   onWindStrengthChange,
   windDirectionDeg,
@@ -296,6 +301,8 @@ export function ControlDock({
       data-real-env-weather={realEnvConfig?.weatherLabel ?? ''}
       data-terrain={terrainPreset}
       data-world-area={worldAreaScale.toFixed(1)}
+      data-explore-pan={explorePanMode}
+      data-camera-target={`${hud.cameraTargetX.toFixed(1)},${hud.cameraTargetZ.toFixed(1)}`}
     >
       {/* Floating Local Real-World Environment Popover */}
       <LocalEnvironmentPopover
@@ -376,6 +383,23 @@ export function ControlDock({
                 >
                   <Wind className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>唤起清风</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onExplorePanToggle}
+                  aria-pressed={explorePanMode}
+                  title="开启后左键拖拽即可平移漫游全图（默认亦可右键拖拽或双击远方前往）"
+                  className={`inline-flex min-h-[30px] items-center gap-1 rounded-lg border px-2 py-0.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#3D6940] ${
+                    explorePanMode
+                      ? isNight
+                        ? 'border-[#7EB68E]/40 bg-[#38664E] text-[#FAF8EC] shadow-xs'
+                        : 'border-[#365E3B]/40 bg-[#365E3B] text-[#FAF8EC] shadow-xs'
+                      : subtleBtn
+                  }`}
+                >
+                  <Move className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>漫游</span>
                 </button>
 
                 <button

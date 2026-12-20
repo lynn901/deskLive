@@ -2536,7 +2536,9 @@ function generatePlainsPlacements(
 
 /**
  * Populates the expanded outer landscape ring when `activeWorldAreaScale > 1.0` using
- * sublinear density decay and strict OOM-safe instance ceilings across every foliage layer.
+ * lush multi-layered woodland groves (overlapping bushes + broad-crowned trees + cypresses
+ * + flowering undergrowth) distributed smoothly from the core perimeter out to the horizon,
+ * while strictly enforcing OOM-safe instance ceilings across every foliage layer.
  * At 1.0x area, returns the exact core placement lists untouched.
  */
 function applyOuterAreaVistaAndCaps(
@@ -2564,106 +2566,153 @@ function applyOuterAreaVistaAndCaps(
   }
 
   const outerRand = mulberry32((((seed ^ 0x9f3b21) >>> 0) + Math.round(activeWorldAreaScale * 97)) || 1);
-  const minX = WORLD_BOUNDS.minX + 8;
-  const maxX = WORLD_BOUNDS.maxX - 8;
-  const minZ = WORLD_BOUNDS.minZ + 10;
-  const maxZ = WORLD_BOUNDS.maxZ - 8;
+  const minX = WORLD_BOUNDS.minX + 7;
+  const maxX = WORLD_BOUNDS.maxX - 7;
+  const minZ = WORLD_BOUNDS.minZ + 9;
+  const maxZ = WORLD_BOUNDS.maxZ - 7;
+  const centerZ = budget.terrainCenterZ;
+  const maxSpanX = Math.max(70, (maxX - minX) * 0.5);
+  const maxSpanZ = Math.max(60, (maxZ - minZ) * 0.5);
 
-  // Core 1x exclusion ellipse so outer-ring props fill only the newly revealed territory
+  const isPlains = activeTerrainPreset === 'plains';
+  const isHighland = activeTerrainPreset === 'highland';
+
+  // Core 1x exclusion ellipse (slightly tighter so there is NO sparse seam around the original 1x perimeter)
   const isInOuterRing = (x: number, z: number): boolean => {
     if (x < minX || x > maxX || z < minZ || z > maxZ) return false;
-    // Keep foreground camera entry sightline clean
-    if (z > 16.0 && Math.abs(x) < 16.0) return false;
-    if (isNearPond(x, z, 4.0) || isNearHeroSubject(x, z, 6.0)) return false;
-    const coreNorm = Math.pow(x / 60.0, 2) + Math.pow((z + 24.0) / 52.0, 2);
+    // Keep foreground camera entry lane clear right in front of default storybook vantage
+    if (z > 18.0 && z < 44.0 && Math.abs(x) < 13.0) return false;
+    if (isNearPond(x, z, 3.6) || isNearHeroSubject(x, z, 5.2)) return false;
+    const coreNorm = Math.pow(x / 54.0, 2) + Math.pow((z + 22.0) / 46.0, 2);
     return coreNorm >= 1.0;
   };
 
-  const sampleOuterPoint = (): Vec2 | null => {
-    for (let attempt = 0; attempt < 24; attempt++) {
-      const x = minX + outerRand() * (maxX - minX);
-      const z = minZ + outerRand() * (maxZ - minZ);
+  // Sample outer points with smooth radial falloff: ~62% in lush mid-outer belt, ~38% across deep outer frontier
+  const sampleOuterPoint = (preferMidBelt = true): Vec2 | null => {
+    for (let attempt = 0; attempt < 28; attempt++) {
+      let x: number;
+      let z: number;
+      if (preferMidBelt && outerRand() < 0.64) {
+        const angle = outerRand() * Math.PI * 2;
+        const radial = 0.44 + Math.pow(outerRand(), 0.78) * 0.48;
+        x = Math.cos(angle) * maxSpanX * radial;
+        z = centerZ + Math.sin(angle) * maxSpanZ * radial;
+      } else {
+        x = minX + outerRand() * (maxX - minX);
+        z = minZ + outerRand() * (maxZ - minZ);
+      }
       if (isInOuterRing(x, z)) return { x, z };
     }
     return null;
   };
 
-  const isPlains = activeTerrainPreset === 'plains';
-  const isHighland = activeTerrainPreset === 'highland';
+  // Build evenly-spaced organic woodland grove centers across 360° of the expanded territory
+  // (using golden-angle stratified rings so no eastern/western flank is ever left bare)
+  const groveCount = Math.round(42 + (budget.areaMultiplier - 1.0) * 32);
+  const groveCenters: Array<{ x: number; z: number; radius: number }> = [];
+  const goldenAngle = 2.399963229728653;
+  for (let i = 0; i < groveCount; i++) {
+    const t = (i + 0.5) / groveCount;
+    const angle = i * goldenAngle + (outerRand() - 0.5) * 0.35;
+    const radial = 0.38 + Math.sqrt(t) * 0.58;
+    const gx = Math.cos(angle) * maxSpanX * radial;
+    const gz = centerZ + Math.sin(angle) * maxSpanZ * radial;
+    const pt = isInOuterRing(gx, gz) ? { x: gx, z: gz } : sampleOuterPoint(i < groveCount * 0.65);
+    if (!pt) continue;
+    groveCenters.push({
+      x: pt.x,
+      z: pt.z,
+      radius: (isPlains ? 10.5 : 12.0) + outerRand() * 10.0,
+    });
+  }
 
-  // 1. Outer-ring woodland bush masses (slightly larger silhouettes so fewer instances fill vast horizons richly)
+  const sampleClusteredOuterPoint = (clusterChance = 0.76): Vec2 | null => {
+    if (groveCenters.length > 0 && outerRand() < clusterChance) {
+      for (let attempt = 0; attempt < 10; attempt++) {
+        const g = groveCenters[Math.floor(outerRand() * groveCenters.length)];
+        const ang = outerRand() * Math.PI * 2;
+        const dist = Math.sqrt(outerRand()) * g.radius;
+        const x = g.x + Math.cos(ang) * dist;
+        const z = g.z + Math.sin(ang) * dist;
+        if (isInOuterRing(x, z)) return { x, z };
+      }
+    }
+    return sampleOuterPoint(true);
+  };
+
+  // 1. Lush outer-ring woodland bush masses (clustered undergrowth + rounded canopy mounds)
   const bushQuota = Math.min(budget.outerBushesCap, Math.max(0, budget.maxBushes - result.bushes.length));
   for (let i = 0; i < bushQuota; i++) {
-    const pt = sampleOuterPoint();
+    const pt = sampleClusteredOuterPoint(0.8);
     if (!pt) break;
-    if (isHighland && groundHeightAt(pt.x, pt.z) > 25 && outerRand() < 0.45) continue;
-    const baseRadius = (isPlains ? 2.4 : 2.8) + outerRand() * 2.4;
-    const heightFactor = (isPlains ? 0.60 : 0.72) + outerRand() * 0.34;
+    if (isHighland && groundHeightAt(pt.x, pt.z) > 26 && outerRand() < 0.35) continue;
+    const baseRadius = (isPlains ? 2.2 : 2.5) + outerRand() * 2.4;
+    const heightFactor = (isPlains ? 0.62 : 0.74) + outerRand() * 0.34;
     result.bushes.push({
       x: pt.x,
       z: pt.z,
-      scaleX: baseRadius * (0.95 + outerRand() * 0.32),
+      scaleX: baseRadius * (0.94 + outerRand() * 0.34),
       scaleY: baseRadius * heightFactor,
-      scaleZ: baseRadius * (0.88 + outerRand() * 0.28),
+      scaleZ: baseRadius * (0.88 + outerRand() * 0.30),
       rotationY: outerRand() * Math.PI * 2,
-      colorIndex: outerRand() < 0.55 ? 5 : 4,
+      colorIndex: outerRand() < 0.45 ? 5 : outerRand() < 0.78 ? 4 : 3,
       variant: Math.floor(outerRand() * 6),
       isRecruitment: false,
     });
   }
 
-  // 2. Outer-ring horizon cypress spires
+  // 2. Outer-ring cypress groves & alpine ridge silhouettes
   const cypressQuota = Math.min(
     budget.outerCypressesCap,
     Math.max(0, budget.maxCypresses - result.cypresses.length),
   );
   for (let i = 0; i < cypressQuota; i++) {
-    const pt = sampleOuterPoint();
+    const pt = sampleClusteredOuterPoint(0.74);
     if (!pt) break;
     result.cypresses.push({
       x: pt.x,
       z: pt.z,
-      height: 10.5 + outerRand() * 7.8,
-      radius: 1.18 + outerRand() * 0.62,
+      height: (isPlains ? 9.5 : 10.6) + outerRand() * 7.6,
+      radius: 1.16 + outerRand() * 0.62,
       leanX: (outerRand() - 0.5) * 0.04,
       leanZ: (outerRand() - 0.5) * 0.04,
-      colorIndex: outerRand() < 0.62 ? 2 : 1,
+      colorIndex: outerRand() < 0.58 ? 2 : outerRand() < 0.85 ? 1 : 0,
       variant: Math.floor(outerRand() * 3),
       isRecruitment: false,
     });
   }
 
-  // 3. Outer-ring broad-crowned deciduous groves
+  // 3. Outer-ring broad-crowned deciduous woodland groves
   const smallTreeQuota = Math.min(
     budget.outerSmallTreesCap,
     Math.max(0, budget.maxSmallTrees - result.smallTrees.length),
   );
   for (let i = 0; i < smallTreeQuota; i++) {
-    const pt = sampleOuterPoint();
+    const pt = sampleClusteredOuterPoint(0.8);
     if (!pt) break;
     result.smallTrees.push({
       x: pt.x,
       z: pt.z,
-      scale: 1.24 + outerRand() * 0.58,
+      scale: (isPlains ? 1.3 : 1.24) + outerRand() * 0.64,
       rotationY: outerRand() * Math.PI * 2,
-      colorIndex: outerRand() < 0.55 ? 2 : 3,
+      colorIndex: outerRand() < 0.48 ? 2 : outerRand() < 0.82 ? 3 : 1,
       variant: Math.floor(outerRand() * 3),
       isRecruitment: false,
     });
   }
 
-  // 4. Outer-ring wild apple & sakura accent groves
+  // 4. Outer-ring wild apple & mountain sakura accent groves
   const appleQuota = Math.min(
     budget.outerAppleTreesCap,
     Math.max(0, budget.maxAppleTrees - result.appleTrees.length),
   );
   for (let i = 0; i < appleQuota; i++) {
-    const pt = sampleOuterPoint();
+    const pt = sampleClusteredOuterPoint(0.72);
     if (!pt) break;
     result.appleTrees.push({
       x: pt.x,
       z: pt.z,
-      scale: 1.12 + outerRand() * 0.36,
+      scale: 1.1 + outerRand() * 0.38,
       rotationY: outerRand() * Math.PI * 2,
       variant: Math.floor(outerRand() * 3),
       isRecruitment: false,
@@ -2675,19 +2724,19 @@ function applyOuterAreaVistaAndCaps(
     Math.max(0, budget.maxSakuraTrees - result.sakuraTrees.length),
   );
   for (let i = 0; i < sakuraQuota; i++) {
-    const pt = sampleOuterPoint();
+    const pt = sampleClusteredOuterPoint(0.72);
     if (!pt) break;
     result.sakuraTrees.push({
       x: pt.x,
       z: pt.z,
-      scale: 1.18 + outerRand() * 0.38,
+      scale: 1.16 + outerRand() * 0.42,
       rotationY: outerRand() * Math.PI * 2,
       variant: Math.floor(outerRand() * 2),
       isRecruitment: false,
     });
   }
 
-  // 5. Outer-ring distant wildflower meadow sweeps (strictly capped)
+  // 5. Outer-ring seasonal wildflower meadows tucked along sunlit glades & grove margins
   const flowerQuota = Math.min(
     budget.outerFlowersCap,
     Math.max(0, budget.maxFlowers - result.seasonalFlowers.length),
@@ -2699,12 +2748,12 @@ function applyOuterAreaVistaAndCaps(
     'winterSnowdrop',
   ];
   for (let i = 0; i < flowerQuota; i++) {
-    const pt = sampleOuterPoint();
+    const pt = sampleClusteredOuterPoint(0.62);
     if (!pt) break;
     result.seasonalFlowers.push({
       x: pt.x,
       z: pt.z,
-      scale: 1.25 + outerRand() * 0.65,
+      scale: 1.18 + outerRand() * 0.62,
       rotationY: outerRand() * Math.PI * 2,
       species: speciesList[i % speciesList.length],
       colorVariant: Math.floor(outerRand() * 3),

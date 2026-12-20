@@ -52,6 +52,8 @@ const INITIAL_HUD: WorldHudSnapshot = {
   hedgehogActivity: 'sleep',
   hedgehogX: -5.2,
   hedgehogZ: 8.6,
+  cameraTargetX: 0,
+  cameraTargetZ: -12,
   soundscapeLabel: '晴日林风',
 };
 
@@ -75,6 +77,7 @@ export default function App() {
 
   const [collapsed, setCollapsed] = useState(false);
   const [windSweepEnabled, setWindSweepEnabled] = useState(false);
+  const [explorePanMode, setExplorePanMode] = useState(false);
   const [windStrength, setWindStrength] = useState(0.7);
   const [windDirectionDeg, setWindDirectionDeg] = useState(75);
   const [timeOfDay, setTimeOfDay] = useState<TimeOfDay>('day');
@@ -112,6 +115,7 @@ export default function App() {
   // Snapshot of current environment state so switching terrains preserves weather, time, season, wind & audio
   const latestEnvRef = useRef({
     windSweepEnabled,
+    explorePanMode,
     windStrength,
     windDirectionDeg,
     timeOfDay,
@@ -129,6 +133,7 @@ export default function App() {
   });
   latestEnvRef.current = {
     windSweepEnabled,
+    explorePanMode,
     windStrength,
     windDirectionDeg,
     timeOfDay,
@@ -176,6 +181,8 @@ export default function App() {
         prev.hedgehogActivity === next.hedgehogActivity &&
         Math.round(prev.hedgehogX * 5) === Math.round(next.hedgehogX * 5) &&
         Math.round(prev.hedgehogZ * 5) === Math.round(next.hedgehogZ * 5) &&
+        Math.round(prev.cameraTargetX * 2) === Math.round(next.cameraTargetX * 2) &&
+        Math.round(prev.cameraTargetZ * 2) === Math.round(next.cameraTargetZ * 2) &&
         prev.soundscapeLabel === next.soundscapeLabel
       ) {
         return prev;
@@ -205,6 +212,7 @@ export default function App() {
     if (hasMountedWorldOnceRef.current) {
       const env = latestEnvRef.current;
       world.setWindSweepEnabled(env.windSweepEnabled);
+      world.setExplorePanMode(env.explorePanMode);
       world.setWindStrength(env.windStrength);
       world.setWindDirection(env.windDirectionDeg);
       world.setSunAngle(env.activeAngle.elevation, env.activeAngle.azimuth);
@@ -374,7 +382,23 @@ export default function App() {
   const handleWindSweepToggle = () => {
     setWindSweepEnabled((prev) => {
       const next = !prev;
+      if (next) {
+        setExplorePanMode(false);
+        worldRef.current?.setExplorePanMode(false);
+      }
       worldRef.current?.setWindSweepEnabled(next);
+      return next;
+    });
+  };
+
+  const handleExplorePanToggle = () => {
+    setExplorePanMode((prev) => {
+      const next = !prev;
+      if (next) {
+        setWindSweepEnabled(false);
+        worldRef.current?.setWindSweepEnabled(false);
+      }
+      worldRef.current?.setExplorePanMode(next);
       return next;
     });
   };
@@ -615,7 +639,9 @@ export default function App() {
         >
           {windSweepEnabled
             ? '在山谷中点击或拖拽扫过清风，吹动林木与落叶随风摇曳'
-            : '点击林间小动物或草地互动 · 拖拽旋转视角 · 滑动时间轴见证草木枯荣'}
+            : explorePanMode
+              ? '左键拖拽平移漫游全图 · 右键拖拽旋转视角 · 双击远方快速前往'
+              : '左键拖拽旋转 · 右键拖拽或双击远方漫游全图 · 滚轮缩放视角'}
         </p>
       </header>
 
@@ -649,6 +675,8 @@ export default function App() {
         onToggleCollapse={() => setCollapsed((v) => !v)}
         windSweepEnabled={windSweepEnabled}
         onWindSweepToggle={handleWindSweepToggle}
+        explorePanMode={explorePanMode}
+        onExplorePanToggle={handleExplorePanToggle}
         windStrength={windStrength}
         onWindStrengthChange={handleWindChange}
         windDirectionDeg={windDirectionDeg}

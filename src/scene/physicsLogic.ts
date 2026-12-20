@@ -794,8 +794,13 @@ export interface SunShadowRig {
  * tree across the sunlit meadow, flanks, and far ridge stays inside the shadow
  * frustum at any sun elevation (10°–84°) and azimuth (0°–360°).
  */
-export function computeSunShadowRig(sunDirection: Vec3): SunShadowRig {
-  const target: Vec3 = { x: 0, y: 9.0, z: -20.0 };
+export function computeSunShadowRig(
+  sunDirection: Vec3,
+  focusCenter?: { x: number; y: number; z: number },
+): SunShadowRig {
+  const target: Vec3 = focusCenter
+    ? { x: focusCenter.x, y: focusCenter.y, z: focusCenter.z }
+    : { x: 0, y: 9.0, z: -20.0 };
   const sunDistance = 112;
   return {
     target,

@@ -12,6 +12,7 @@ import {
   pondWaterSurfaceY,
   POND_CENTER,
   HERO_LANDMARKS,
+  WORLD_BOUNDS,
   ANIMAL_ROAM_BOUNDS,
   isInsideOpenMeadow,
   setActiveTerrainPreset,
@@ -31,6 +32,7 @@ import {
   type WillowTreePlacement,
 } from './terrainMath';
 import {
+  clampCameraExplorePose,
   clampWorldAreaMultiplier,
   computeWorldAreaBudget,
   mapConcentratedAxis,
@@ -224,6 +226,8 @@ export interface WorldHudSnapshot {
   hedgehogActivity: HedgehogActivity;
   hedgehogX: number;
   hedgehogZ: number;
+  cameraTargetX: number;
+  cameraTargetZ: number;
   soundscapeLabel: string;
 }
 
@@ -550,8 +554,12 @@ export class StorybookWorld {
   private readonly terrainPreset: TerrainPresetId;
   private readonly worldAreaScale: number;
   private readonly areaBudget: WorldAreaBudget;
+  private explorePanMode = false;
+  private readonly pressedNavKeys = new Set<string>();
   private lastFlowerCullCamX = Number.NaN;
   private lastFlowerCullCamZ = Number.NaN;
+  private lastShadowFocusX = 0;
+  private lastShadowFocusZ = -20;
 
   // Dynamic living ecology batches & shared valley wind shader uniforms
   private readonly forestRandomSeed: number;
@@ -737,6 +745,10 @@ export class StorybookWorld {
   private readonly boundPointerDown: (e: PointerEvent) => void;
   private readonly boundPointerMove: (e: PointerEvent) => void;
   private readonly boundPointerUp: (e: PointerEvent) => void;
+  private readonly boundDoubleClick: (e: MouseEvent) => void;
+  private readonly boundContextMenu: (e: MouseEvent) => void;
+  private readonly boundKeyDown: (e: KeyboardEvent) => void;
+  private readonly boundKeyUp: (e: KeyboardEvent) => void;
   private readonly boundContextLost: (e: Event) => void;
   private readonly boundContextRestored: () => void;
 
@@ -820,15 +832,26 @@ export class StorybookWorld {
     this.controls.target.set(...initialPreset.target);
     this.controls.enableDamping = !this.isSoftwareGl;
     this.controls.dampingFactor = 0.06;
+    this.controls.enablePan = true;
+    this.controls.screenSpacePanning = false;
     this.controls.minDistance = 3.6;
     this.controls.maxDistance = this.areaBudget.controlsMaxDistance;
-    this.controls.minPolarAngle = 0.25;
+    this.controls.minPolarAngle = 0.22;
     this.controls.maxPolarAngle = Math.PI * 0.485;
-    this.controls.panSpeed = 0.7;
-    this.controls.rotateSpeed = 0.72;
+    this.controls.panSpeed = 0.95 + (this.areaBudget.linearScale - 1.0) * 0.32;
+    this.controls.rotateSpeed = 0.78;
+    this.controls.zoomSpeed = 1.15;
+    this.controls.mouseButtons = {
+      LEFT: THREE.MOUSE.ROTATE,
+      MIDDLE: THREE.MOUSE.PAN,
+      RIGHT: THREE.MOUSE.PAN,
+    };
     this.controls.addEventListener('start', () => {
       this.cameraTransitionActive = false;
       this.animalFollowTarget = null;
+    });
+    this.controls.addEventListener('end', () => {
+      this.emitHud();
     });
     this.controls.update();
 
@@ -1119,6 +1142,12 @@ export class StorybookWorld {
     this.boundPointerDown = this.handlePointerDown.bind(this);
     this.boundPointerMove = this.handlePointerMove.bind(this);
     this.boundPointerUp = this.handlePointerUp.bind(this);
+    this.boundDoubleClick = this.handleDoubleClick.bind(this);
+    this.boundContextMenu = (e: MouseEvent) => {
+      e.preventDefault();
+    };
+    this.boundKeyDown = this.handleKeyDown.bind(this);
+    this.boundKeyUp = this.handleKeyUp.bind(this);
     this.boundContextLost = (e: Event) => {
       e.preventDefault();
       this.onContextLost?.();
@@ -1128,9 +1157,13 @@ export class StorybookWorld {
     };
 
     window.addEventListener('resize', this.boundResize);
+    window.addEventListener('keydown', this.boundKeyDown);
+    window.addEventListener('keyup', this.boundKeyUp);
     this.renderer.domElement.addEventListener('pointerdown', this.boundPointerDown);
     this.renderer.domElement.addEventListener('pointermove', this.boundPointerMove);
     this.renderer.domElement.addEventListener('pointerup', this.boundPointerUp);
+    this.renderer.domElement.addEventListener('dblclick', this.boundDoubleClick);
+    this.renderer.domElement.addEventListener('contextmenu', this.boundContextMenu);
     this.renderer.domElement.addEventListener('webglcontextlost', this.boundContextLost);
     this.renderer.domElement.addEventListener('webglcontextrestored', this.boundContextRestored);
 
@@ -5044,6 +5077,31 @@ export class StorybookWorld {
       this.controls.enabled = true;
       this.lastWindDragPoint = null;
     }
+    this.renderer.domElement.style.cursor = enabled
+      ? 'crosshair'
+      : this.explorePanMode
+        ? 'grab'
+        : '';
+  }
+
+  public setExplorePanMode(enabled: boolean): void {
+    this.explorePanMode = enabled;
+    this.controls.mouseButtons = enabled
+      ? {
+          LEFT: THREE.MOUSE.PAN,
+          MIDDLE: THREE.MOUSE.DOLLY,
+          RIGHT: THREE.MOUSE.ROTATE,
+        }
+      : {
+          LEFT: THREE.MOUSE.ROTATE,
+          MIDDLE: THREE.MOUSE.PAN,
+          RIGHT: THREE.MOUSE.PAN,
+        };
+    this.renderer.domElement.style.cursor = this.windSweepEnabled
+      ? 'crosshair'
+      : enabled
+        ? 'grab'
+        : '';
   }
 
   public setWindStrength(strength: number): void {
@@ -5078,7 +5136,17 @@ export class StorybookWorld {
     const lunar = computeMoonPhaseAppearance(this.moonPhase);
     const isNight = this.timeOfDay === 'night';
 
-    const shadowRig = computeSunShadowRig(atmo.direction);
+    const shadowFocus =
+      this.worldAreaScale > 1.05
+        ? {
+            x: this.controls.target.x,
+            y: Math.max(4, groundHeightAt(this.controls.target.x, this.controls.target.z) + 3),
+            z: this.controls.target.z,
+          }
+        : undefined;
+    const shadowRig = computeSunShadowRig(atmo.direction, shadowFocus);
+    this.lastShadowFocusX = shadowRig.target.x;
+    this.lastShadowFocusZ = shadowRig.target.z;
     this.sunLight.target.position.set(
       shadowRig.target.x,
       shadowRig.target.y,
@@ -5444,6 +5512,71 @@ export class StorybookWorld {
     this.raycaster.setFromCamera(this.pointerNdc, this.camera);
     const hits = this.raycaster.intersectObjects(this.interactables, false);
     return hits.length > 0 ? hits[0] : null;
+  }
+
+  private handleDoubleClick(e: MouseEvent): void {
+    if (this.windSweepEnabled) return;
+    const hit = this.raycastInteractables(e.clientX, e.clientY);
+    if (!hit) return;
+
+    const pt = hit.point;
+    const groundY = groundHeightAt(pt.x, pt.z);
+    // Glide camera & orbit focus smoothly to the double-clicked region while keeping current viewing direction
+    const offsetX = this.camera.position.x - this.controls.target.x;
+    const offsetY = this.camera.position.y - this.controls.target.y;
+    const offsetZ = this.camera.position.z - this.controls.target.z;
+    const currentDist = Math.hypot(offsetX, offsetY, offsetZ) || 26;
+    const desiredDist = THREE.MathUtils.clamp(currentDist, 16, 38);
+    const scale = desiredDist / currentDist;
+
+    const rawTargetX = pt.x;
+    const rawTargetY = groundY + 1.2;
+    const rawTargetZ = pt.z;
+    const rawCamX = rawTargetX + offsetX * scale;
+    const rawCamY = Math.max(rawTargetY + 6.5, rawTargetY + offsetY * scale);
+    const rawCamZ = rawTargetZ + offsetZ * scale;
+
+    const exploreMargin = Math.round(34 + (this.areaBudget.linearScale - 1.0) * 26);
+    const clamped = clampCameraExplorePose(
+      rawTargetX,
+      rawTargetY,
+      rawTargetZ,
+      rawCamX,
+      rawCamY,
+      rawCamZ,
+      WORLD_BOUNDS,
+      groundHeightAt,
+      exploreMargin,
+    );
+
+    this.animalFollowTarget = null;
+    _targetLook.set(clamped.targetX, clamped.targetY, clamped.targetZ);
+    _targetPos.set(clamped.camX, clamped.camY, clamped.camZ);
+    this.cameraTransitionActive = true;
+    this.particles.triggerRipple(clamped.targetX, clamped.targetZ, 0xf2f0d4, 2.4);
+  }
+
+  private handleKeyDown(e: KeyboardEvent): void {
+    const tag = (e.target as HTMLElement | null)?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if (
+      e.code === 'KeyW' ||
+      e.code === 'KeyA' ||
+      e.code === 'KeyS' ||
+      e.code === 'KeyD' ||
+      e.code === 'ArrowUp' ||
+      e.code === 'ArrowDown' ||
+      e.code === 'ArrowLeft' ||
+      e.code === 'ArrowRight'
+    ) {
+      this.pressedNavKeys.add(e.code);
+      this.cameraTransitionActive = false;
+      this.animalFollowTarget = null;
+    }
+  }
+
+  private handleKeyUp(e: KeyboardEvent): void {
+    this.pressedNavKeys.delete(e.code);
   }
 
   private handlePointerDown(e: PointerEvent): void {
@@ -6261,7 +6394,80 @@ export class StorybookWorld {
         this.cameraTransitionActive = false;
       }
     }
+    // Smooth horizontal keyboard exploration (WASD / Arrow keys) across the full terrain
+    if (this.pressedNavKeys.size > 0) {
+      const forwardX = this.controls.target.x - this.camera.position.x;
+      const forwardZ = this.controls.target.z - this.camera.position.z;
+      const fLen = Math.hypot(forwardX, forwardZ) || 1;
+      const fx = forwardX / fLen;
+      const fz = forwardZ / fLen;
+      const rx = -fz;
+      const rz = fx;
+      let moveF = 0;
+      let moveR = 0;
+      if (this.pressedNavKeys.has('KeyW') || this.pressedNavKeys.has('ArrowUp')) moveF += 1;
+      if (this.pressedNavKeys.has('KeyS') || this.pressedNavKeys.has('ArrowDown')) moveF -= 1;
+      if (this.pressedNavKeys.has('KeyD') || this.pressedNavKeys.has('ArrowRight')) moveR += 1;
+      if (this.pressedNavKeys.has('KeyA') || this.pressedNavKeys.has('ArrowLeft')) moveR -= 1;
+      if (moveF !== 0 || moveR !== 0) {
+        const mLen = Math.hypot(moveF, moveR);
+        const camDist = this.camera.position.distanceTo(this.controls.target);
+        const speed = Math.max(18, Math.min(68, camDist * 0.92)) * cameraDt;
+        const stepX = ((fx * moveF + rx * moveR) / mLen) * speed;
+        const stepZ = ((fz * moveF + rz * moveR) / mLen) * speed;
+        this.camera.position.x += stepX;
+        this.camera.position.z += stepZ;
+        this.controls.target.x += stepX;
+        this.controls.target.z += stepZ;
+      }
+    }
+
     this.controls.update();
+
+    // Keep mouse-panned camera & orbit focus cleanly inside world bounds and hugging local terrain height
+    if (!this.animalFollowTarget && !this.cameraTransitionActive) {
+      const exploreMargin = Math.round(34 + (this.areaBudget.linearScale - 1.0) * 26);
+      const clamped = clampCameraExplorePose(
+        this.controls.target.x,
+        this.controls.target.y,
+        this.controls.target.z,
+        this.camera.position.x,
+        this.camera.position.y,
+        this.camera.position.z,
+        WORLD_BOUNDS,
+        groundHeightAt,
+        exploreMargin,
+      );
+      this.controls.target.set(clamped.targetX, clamped.targetY, clamped.targetZ);
+      this.camera.position.set(clamped.camX, clamped.camY, clamped.camZ);
+    }
+
+    // Recenter directional shadow frustum when exploring distant regions of expanded worlds (0 extra GPU memory)
+    if (this.worldAreaScale > 1.05 && this.sunLight.castShadow) {
+      const sdx = this.controls.target.x - this.lastShadowFocusX;
+      const sdz = this.controls.target.z - this.lastShadowFocusZ;
+      if (sdx * sdx + sdz * sdz > 324) {
+        const atmo = computeWeatherAtmosphere(
+          this.weather,
+          this.sunElevationDeg,
+          this.sunAzimuthDeg,
+          this.timeOfDay,
+          this.moonPhase,
+        );
+        const shadowRig = computeSunShadowRig(atmo.direction, {
+          x: this.controls.target.x,
+          y: Math.max(4, groundHeightAt(this.controls.target.x, this.controls.target.z) + 3),
+          z: this.controls.target.z,
+        });
+        this.lastShadowFocusX = shadowRig.target.x;
+        this.lastShadowFocusZ = shadowRig.target.z;
+        this.sunLight.target.position.set(shadowRig.target.x, shadowRig.target.y, shadowRig.target.z);
+        this.sunLight.target.updateMatrixWorld();
+        this.sunLight.position.set(shadowRig.position.x, shadowRig.position.y, shadowRig.position.z);
+        this.shadowDirty = true;
+      }
+    }
+
     if (this.moonDiscMesh && this.moonDiscMesh.visible) {
       this.moonDiscMesh.lookAt(this.camera.position);
     }
@@ -6310,6 +6516,8 @@ export class StorybookWorld {
       hedgehogActivity: h0?.activity ?? 'sleep',
       hedgehogX: h0?.x ?? -5.2,
       hedgehogZ: h0?.z ?? 8.6,
+      cameraTargetX: this.controls.target.x,
+      cameraTargetZ: this.controls.target.z,
       soundscapeLabel: this.audio.getProfileLabel(),
     });
   }
@@ -6383,14 +6591,19 @@ export class StorybookWorld {
     window.clearTimeout(this.frameId);
 
     window.removeEventListener('resize', this.boundResize);
+    window.removeEventListener('keydown', this.boundKeyDown);
+    window.removeEventListener('keyup', this.boundKeyUp);
     this.renderer.domElement.removeEventListener('pointerdown', this.boundPointerDown);
     this.renderer.domElement.removeEventListener('pointermove', this.boundPointerMove);
     this.renderer.domElement.removeEventListener('pointerup', this.boundPointerUp);
+    this.renderer.domElement.removeEventListener('dblclick', this.boundDoubleClick);
+    this.renderer.domElement.removeEventListener('contextmenu', this.boundContextMenu);
     this.renderer.domElement.removeEventListener('webglcontextlost', this.boundContextLost);
     this.renderer.domElement.removeEventListener(
       'webglcontextrestored',
       this.boundContextRestored,
     );
+    this.pressedNavKeys.clear();
 
     this.controls.dispose();
     this.fox.dispose();

@@ -32,6 +32,7 @@ import {
   WORLD_AREA_MAX,
   WORLD_AREA_MIN,
   WORLD_AREA_PRESETS,
+  clampCameraExplorePose,
   clampWorldAreaMultiplier,
   computeWorldAreaBudget,
   mapConcentratedAxis,
@@ -3937,14 +3938,14 @@ test('world area scaling (1x–4x) expands terrain & outer forest vistas across 
       assert.ok(layout.sakuraTrees.length <= budget.maxSakuraTrees, `${preset} sakuraTrees <= ${budget.maxSakuraTrees}`);
       assert.ok(layout.seasonalFlowers.length <= budget.maxFlowers, `${preset} flowers <= ${budget.maxFlowers}`);
 
-      // Outer ring beyond standard 1x perimeter actually contains populated woodland vistas
+      // Outer ring beyond standard 1x perimeter is lushly populated with multi-layered woodland groves
       const outerTrees =
-        layout.cypresses.filter((c) => Math.abs(c.x) > 66 || c.z < -78).length +
-        layout.smallTrees.filter((t) => Math.abs(t.x) > 66 || t.z < -78).length +
-        layout.bushes.filter((b) => Math.abs(b.x) > 66 || b.z < -78).length;
+        layout.cypresses.filter((c) => Math.abs(c.x) > 58 || c.z < -70).length +
+        layout.smallTrees.filter((t) => Math.abs(t.x) > 58 || t.z < -70).length +
+        layout.bushes.filter((b) => Math.abs(b.x) > 58 || b.z < -70).length;
       assert.ok(
-        outerTrees >= 45,
-        `${preset} at 4x should populate outer vista ring beyond 1x perimeter, got ${outerTrees}`,
+        outerTrees >= 450,
+        `${preset} at 4x should populate lush dense outer forests beyond 1x perimeter, got ${outerTrees}`,
       );
 
       // Finite elevation across far expanded corners and dry outer placements
@@ -3961,6 +3962,36 @@ test('world area scaling (1x–4x) expands terrain & outer forest vistas across 
         assert.equal(pondDistanceInfo(b.x, b.z).inWater, false, `${preset} bush must stay dry`);
       }
     }
+
+    // 3. Camera exploration clamping keeps mouse-panned view inside 4x world bounds and above hills
+    const clampedOutOfBounds = clampCameraExplorePose(
+      999,
+      -20,
+      -999,
+      1020,
+      -15,
+      -970,
+      WORLD_BOUNDS,
+      groundHeightAt,
+    );
+    assert.ok(
+      clampedOutOfBounds.targetX <= WORLD_BOUNDS.maxX - 13.9 &&
+        clampedOutOfBounds.targetZ >= WORLD_BOUNDS.minZ + 13.9,
+      'panned camera target must clamp cleanly inside expanded world bounds',
+    );
+    const localGround = groundHeightAt(clampedOutOfBounds.camX, clampedOutOfBounds.camZ);
+    assert.ok(
+      clampedOutOfBounds.camY >= localGround + 1.5,
+      'panned camera must stay safely above outer hillside terrain',
+    );
+
+    // 4. Dynamic shadow rig recenters onto explored far regions
+    const farShadow = computeSunShadowRig(
+      { x: 0.4, y: 0.7, z: 0.5 },
+      { x: 110, y: 12, z: -95 },
+    );
+    assert.equal(farShadow.target.x, 110);
+    assert.equal(farShadow.target.z, -95);
   } finally {
     setActiveWorldAreaScale(1.0);
     setActiveTerrainPreset('valley');
