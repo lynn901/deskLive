@@ -1,20 +1,38 @@
 import type { DesktopObstaclesPayload } from '../scene/desktopAvoidanceLogic';
 import type { RealWeatherObservation } from '../scene/realEnvLogic';
+import type { TerrainPresetId } from '../scene/terrainMath';
+import { clampWorldAreaMultiplier } from '../scene/worldScaleLogic';
 
 /**
- * macOS native host <-> Web bridge (Bridge Contract v1).
+ * macOS native host <-> Web bridge (Bridge Contract v2).
  *
  * Host -> Web:
- *   - `window.__DESKLIVE_MACOS__ = { platform: 'macos', version: '1.0.0' }`
+ *   - `window.__DESKLIVE_MACOS__ = { platform: 'macos', version: '2.0.0', surface: 'wallpaper' | 'menubar' }`
  *   - `window.__DESKLIVE_RECEIVE__(msg)`
+ *     1. `{ type: 'desktop-obstacles', payload: DesktopObstaclesPayload }`
+ *     2. `{ type: 'desktop-env', payload: DesktopEnvPayload }`
+ *     3. `{ type: 'desktop-settings', payload: DesktopSettingsPayload }`
  *
  * Web -> Host:
  *   - `window.webkit?.messageHandlers?.deskLive?.postMessage(msg)`
+ *     1. `{ type: 'ready', payload?: { surface?: 'wallpaper' | 'menubar' } }`
+ *     2. `{ type: 'update-settings', payload: Partial<DesktopSettingsPayload> }`
+ *     3. `{ type: 'request-refresh-location' }`
+ *     4. `{ type: 'select-location', payload: { name, regionLabel?, latitude, longitude } }`
+ *     5. `{ type: 'reset-auto-location' }`
+ *     6. `{ type: 'update-env-sync', payload: { writeEnvFiles?, syncLaunchctl? } }`
+ *     7. `{ type: 'open-permission-settings', payload: { kind: 'accessibility' | 'location' } }`
+ *     8. `{ type: 'open-env-folder' }`
+ *     9. `{ type: 'quit-app' }`
  */
+
+export type DesktopSurface = 'wallpaper' | 'menubar';
+export type AppSurfaceMode = DesktopSurface | 'browser';
 
 export interface MacOSHostMetadata {
   platform: 'macos';
   version: string;
+  surface?: DesktopSurface;
 }
 
 export interface DesktopEnvSyncStatus {
@@ -39,21 +57,63 @@ export interface DesktopEnvPayload {
   syncStatus: DesktopEnvSyncStatus;
 }
 
-export type DesktopAppMode = 'wallpaper' | 'interactive';
-
-export interface DesktopModePayload {
-  mode: DesktopAppMode;
+export interface DesktopSettingsPayload {
+  /** Top-down pitch angle in degrees (35..85, default 62). */
+  cameraPitchDeg: number;
+  /** Horizontal orbit yaw angle in degrees (0..360, default 0). */
+  cameraYawDeg: number;
+  /** Top-down view distance scale multiplier (0.65..1.65, default 1.0). */
+  cameraZoom: number;
+  /** Active terrain preset ('valley' | 'highland' | 'plains'). */
+  terrainPreset: TerrainPresetId;
+  /** Automatically select terrain preset from live geography/elevation. */
+  autoTerrainPreset: boolean;
+  /** World area scale multiplier (1.0..4.0, default 1.0). */
+  worldAreaScale: number;
+  /** Enable real-time forest tree & animal avoidance of desktop icons/widgets. */
   avoidanceEnabled: boolean;
+  /** Render desktop obstacle debug wireframe overlay. */
   debugOverlay: boolean;
+  /** Ambient woodland audio enabled. */
+  audioEnabled: boolean;
+  /** Ambient woodland audio volume (0..1, default 0.72). */
+  audioVolume: number;
 }
+
+export const DESKTOP_SETTINGS_LIMITS = {
+  cameraPitchMin: 35,
+  cameraPitchMax: 85,
+  cameraYawMin: 0,
+  cameraYawMax: 360,
+  cameraZoomMin: 0.65,
+  cameraZoomMax: 1.65,
+  worldAreaMin: 1.0,
+  worldAreaMax: 4.0,
+  audioVolumeMin: 0,
+  audioVolumeMax: 1,
+} as const;
+
+export const DEFAULT_DESKTOP_SETTINGS: DesktopSettingsPayload = {
+  cameraPitchDeg: 62,
+  cameraYawDeg: 0,
+  cameraZoom: 1.0,
+  terrainPreset: 'valley',
+  autoTerrainPreset: true,
+  worldAreaScale: 1.0,
+  avoidanceEnabled: true,
+  debugOverlay: false,
+  audioEnabled: false,
+  audioVolume: 0.72,
+};
 
 export type HostToWebMessage =
   | { type: 'desktop-obstacles'; payload: DesktopObstaclesPayload }
   | { type: 'desktop-env'; payload: DesktopEnvPayload }
-  | { type: 'desktop-mode'; payload: DesktopModePayload };
+  | { type: 'desktop-settings'; payload: DesktopSettingsPayload };
 
 export type WebToHostMessage =
-  | { type: 'ready' }
+  | { type: 'ready'; payload?: { surface?: DesktopSurface } }
+  | { type: 'update-settings'; payload: Partial<DesktopSettingsPayload> }
   | { type: 'request-refresh-location' }
   | {
       type: 'select-location';
@@ -64,25 +124,12 @@ export type WebToHostMessage =
         longitude: number;
       };
     }
+  | { type: 'reset-auto-location' }
   | {
       type: 'update-env-sync';
       payload: {
         writeEnvFiles?: boolean;
         syncLaunchctl?: boolean;
-        applyTerrainPreset?: boolean;
-      };
-    }
-  | {
-      type: 'update-avoidance';
-      payload: {
-        enabled?: boolean;
-        debugOverlay?: boolean;
-      };
-    }
-  | {
-      type: 'set-mode';
-      payload: {
-        mode: DesktopAppMode;
       };
     }
   | {
@@ -90,7 +137,9 @@ export type WebToHostMessage =
       payload: {
         kind: 'accessibility' | 'location';
       };
-    };
+    }
+  | { type: 'open-env-folder' }
+  | { type: 'quit-app' };
 
 export type HostMessageListener = (message: HostToWebMessage) => void;
 
@@ -115,9 +164,150 @@ const pendingMessages: HostToWebMessage[] = [];
 const MAX_PENDING_MESSAGES = 16;
 let receiverInstalled = false;
 
+function clampFinite(val: unknown, min: number, max: number, fallback: number): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+  return Math.max(min, Math.min(max, val));
+}
+
+function normalizeYawDeg(val: unknown, fallback: number): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+  if (val === 360) return 360;
+  const wrapped = ((val % 360) + 360) % 360;
+  return Math.round(wrapped * 10) / 10;
+}
+
+function isTerrainPresetId(val: unknown): val is TerrainPresetId {
+  return val === 'valley' || val === 'highland' || val === 'plains';
+}
+
+/**
+ * Validates and clamps any partial or incoming `DesktopSettingsPayload` against
+ * Bridge Contract v2 ranges.
+ */
+export function sanitizeDesktopSettings(
+  raw: Partial<Record<keyof DesktopSettingsPayload, unknown>> | null | undefined,
+  base: DesktopSettingsPayload = DEFAULT_DESKTOP_SETTINGS,
+): DesktopSettingsPayload {
+  const input = raw ?? {};
+  const cameraPitchDeg = Math.round(
+    clampFinite(
+      input.cameraPitchDeg,
+      DESKTOP_SETTINGS_LIMITS.cameraPitchMin,
+      DESKTOP_SETTINGS_LIMITS.cameraPitchMax,
+      base.cameraPitchDeg,
+    ) * 10,
+  ) / 10;
+
+  const cameraYawDeg = normalizeYawDeg(input.cameraYawDeg, base.cameraYawDeg);
+
+  const cameraZoom =
+    Math.round(
+      clampFinite(
+        input.cameraZoom,
+        DESKTOP_SETTINGS_LIMITS.cameraZoomMin,
+        DESKTOP_SETTINGS_LIMITS.cameraZoomMax,
+        base.cameraZoom,
+      ) * 100,
+    ) / 100;
+
+  const terrainPreset: TerrainPresetId = isTerrainPresetId(input.terrainPreset)
+    ? input.terrainPreset
+    : base.terrainPreset;
+
+  const autoTerrainPreset =
+    typeof input.autoTerrainPreset === 'boolean'
+      ? input.autoTerrainPreset
+      : base.autoTerrainPreset;
+
+  const worldAreaScale =
+    typeof input.worldAreaScale === 'number' && Number.isFinite(input.worldAreaScale)
+      ? clampWorldAreaMultiplier(input.worldAreaScale)
+      : base.worldAreaScale;
+
+  const avoidanceEnabled =
+    typeof input.avoidanceEnabled === 'boolean'
+      ? input.avoidanceEnabled
+      : base.avoidanceEnabled;
+
+  const debugOverlay =
+    typeof input.debugOverlay === 'boolean' ? input.debugOverlay : base.debugOverlay;
+
+  const audioEnabled =
+    typeof input.audioEnabled === 'boolean' ? input.audioEnabled : base.audioEnabled;
+
+  const audioVolume =
+    Math.round(
+      clampFinite(
+        input.audioVolume,
+        DESKTOP_SETTINGS_LIMITS.audioVolumeMin,
+        DESKTOP_SETTINGS_LIMITS.audioVolumeMax,
+        base.audioVolume,
+      ) * 100,
+    ) / 100;
+
+  return {
+    cameraPitchDeg,
+    cameraYawDeg,
+    cameraZoom,
+    terrainPreset,
+    autoTerrainPreset,
+    worldAreaScale,
+    avoidanceEnabled,
+    debugOverlay,
+    audioEnabled,
+    audioVolume,
+  };
+}
+
 export function isMacOSDesktopHost(): boolean {
   if (typeof window === 'undefined') return false;
   return window.__DESKLIVE_MACOS__?.platform === 'macos';
+}
+
+export function getMacOSHostMetadata(): MacOSHostMetadata | null {
+  if (!isMacOSDesktopHost()) return null;
+  return window.__DESKLIVE_MACOS__ ?? null;
+}
+
+/**
+ * Pure surface resolver:
+ * - `?surface=menubar` or `window.__DESKLIVE_MACOS__?.surface === 'menubar'` -> `'menubar'`
+ * - `?surface=wallpaper` or `window.__DESKLIVE_MACOS__?.surface === 'wallpaper'` -> `'wallpaper'`
+ * - Otherwise: `'wallpaper'` if running inside macOS host, or `'browser'` in standalone browsers.
+ */
+export function detectDesktopSurface(
+  search?: string,
+  hostMeta?: MacOSHostMetadata | null,
+): AppSurfaceMode {
+  const effectiveSearch =
+    typeof search === 'string'
+      ? search
+      : typeof window !== 'undefined'
+        ? window.location.search
+        : '';
+  const effectiveHost =
+    hostMeta !== undefined ? hostMeta : getMacOSHostMetadata();
+
+  if (effectiveSearch) {
+    const params = new URLSearchParams(effectiveSearch);
+    const paramSurface = params.get('surface');
+    if (paramSurface === 'menubar') return 'menubar';
+    if (paramSurface === 'wallpaper') return 'wallpaper';
+  }
+
+  if (effectiveHost?.platform === 'macos') {
+    if (effectiveHost.surface === 'menubar') return 'menubar';
+    return 'wallpaper';
+  }
+
+  return 'browser';
+}
+
+export function isMenuBarSurface(
+  search?: string,
+  hostMeta?: MacOSHostMetadata | null,
+): boolean {
+  return detectDesktopSurface(search, hostMeta) === 'menubar';
 }
 
 function pad2(n: number): string {
@@ -157,11 +347,6 @@ export function formatSyncTimestamp(value?: number | string): string | null {
   return null;
 }
 
-export function getMacOSHostMetadata(): MacOSHostMetadata | null {
-  if (!isMacOSDesktopHost()) return null;
-  return window.__DESKLIVE_MACOS__ ?? null;
-}
-
 export function parseHostToWebMessage(raw: unknown): HostToWebMessage | null {
   let candidate: unknown = raw;
   if (typeof raw === 'string') {
@@ -173,15 +358,21 @@ export function parseHostToWebMessage(raw: unknown): HostToWebMessage | null {
   }
   if (!candidate || typeof candidate !== 'object') return null;
   const obj = candidate as { type?: unknown; payload?: unknown };
-  if (
-    (obj.type === 'desktop-obstacles' ||
-      obj.type === 'desktop-env' ||
-      obj.type === 'desktop-mode') &&
-    obj.payload &&
-    typeof obj.payload === 'object'
-  ) {
+  if (!obj.payload || typeof obj.payload !== 'object') return null;
+
+  if (obj.type === 'desktop-obstacles' || obj.type === 'desktop-env') {
     return obj as HostToWebMessage;
   }
+
+  if (obj.type === 'desktop-settings') {
+    return {
+      type: 'desktop-settings',
+      payload: sanitizeDesktopSettings(
+        obj.payload as Partial<Record<keyof DesktopSettingsPayload, unknown>>,
+      ),
+    };
+  }
+
   return null;
 }
 
@@ -214,7 +405,7 @@ function ensureHostReceiverInstalled(): void {
 ensureHostReceiverInstalled();
 
 /**
- * Safely posts a contract v1 message to the native macOS WKScriptMessageHandler (`deskLive`).
+ * Safely posts a Contract v2 message to the native macOS WKScriptMessageHandler (`deskLive`).
  * Returns true if the native handler was present and invoked without throwing.
  */
 export function postMessageToMacOSHost(message: WebToHostMessage): boolean {
@@ -231,8 +422,23 @@ export function postMessageToMacOSHost(message: WebToHostMessage): boolean {
   }
 }
 
-export function notifyHostReady(): boolean {
-  return postMessageToMacOSHost({ type: 'ready' });
+export function notifyHostReady(surface?: DesktopSurface): boolean {
+  const resolvedSurface =
+    surface ??
+    (detectDesktopSurface() === 'menubar' ? 'menubar' : 'wallpaper');
+  return postMessageToMacOSHost({
+    type: 'ready',
+    payload: { surface: resolvedSurface },
+  });
+}
+
+export function sendHostUpdateSettings(
+  payload: Partial<DesktopSettingsPayload>,
+): boolean {
+  return postMessageToMacOSHost({
+    type: 'update-settings',
+    payload,
+  });
 }
 
 export function requestHostRefreshLocation(): boolean {
@@ -251,31 +457,17 @@ export function sendHostSelectLocation(payload: {
   });
 }
 
+export function sendHostResetAutoLocation(): boolean {
+  return postMessageToMacOSHost({ type: 'reset-auto-location' });
+}
+
 export function sendHostUpdateEnvSync(payload: {
   writeEnvFiles?: boolean;
   syncLaunchctl?: boolean;
-  applyTerrainPreset?: boolean;
 }): boolean {
   return postMessageToMacOSHost({
     type: 'update-env-sync',
     payload,
-  });
-}
-
-export function sendHostUpdateAvoidance(payload: {
-  enabled?: boolean;
-  debugOverlay?: boolean;
-}): boolean {
-  return postMessageToMacOSHost({
-    type: 'update-avoidance',
-    payload,
-  });
-}
-
-export function sendHostSetMode(mode: DesktopAppMode): boolean {
-  return postMessageToMacOSHost({
-    type: 'set-mode',
-    payload: { mode },
   });
 }
 
@@ -288,13 +480,21 @@ export function sendHostOpenPermissionSettings(
   });
 }
 
+export function sendHostOpenEnvFolder(): boolean {
+  return postMessageToMacOSHost({ type: 'open-env-folder' });
+}
+
+export function sendHostQuitApp(): boolean {
+  return postMessageToMacOSHost({ type: 'quit-app' });
+}
+
 /**
  * Subscribes to messages pushed from the macOS host via `window.__DESKLIVE_RECEIVE__`.
- * Automatically replays any buffered early messages and sends `{ type: 'ready' }` to the host.
+ * Automatically replays any buffered early messages and sends `{ type: 'ready', payload: { surface } }`.
  */
 export function subscribeMacOSHostMessages(
   listener: HostMessageListener,
-  options: { autoNotifyReady?: boolean } = {},
+  options: { autoNotifyReady?: boolean; surface?: DesktopSurface } = {},
 ): () => void {
   ensureHostReceiverInstalled();
   listeners.add(listener);
@@ -311,7 +511,7 @@ export function subscribeMacOSHostMessages(
   }
 
   if (options.autoNotifyReady !== false && isMacOSDesktopHost()) {
-    notifyHostReady();
+    notifyHostReady(options.surface);
   }
 
   return () => {

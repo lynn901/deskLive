@@ -761,3 +761,499 @@ export function getDesktopSimulationPreset(
     DESKTOP_SIMULATION_PRESETS[0]
   );
 }
+
+// ============================================================================
+// World-Space Top-Down Footprint Projection & Forest/Animal Icon Avoidance
+// ============================================================================
+
+export interface WorldObstacleFootprint {
+  id: string;
+  kind: DesktopObstacleKind;
+  label?: string;
+  /** World-space ground center X. */
+  x: number;
+  /** World-space ground center Z. */
+  z: number;
+  /** Half-extent along world X (meters). */
+  radiusX: number;
+  /** Half-extent along world Z (meters). */
+  radiusZ: number;
+  /** Safety breathing margin around the projected footprint (meters). */
+  margin: number;
+  /** Conservative enclosing circle radius = max(radiusX, radiusZ) + margin. */
+  boundingRadius: number;
+}
+
+export type ScreenUvToGroundRayProjector = (
+  screenU: number,
+  screenV: number,
+) => { x: number; z: number } | null;
+
+export interface TreeAvoidanceTransform {
+  /** World-space X displacement away from desktop icon footprint. */
+  offsetX: number;
+  /** World-space Z displacement away from desktop icon footprint. */
+  offsetZ: number;
+  /** Smooth scale multiplier in [0..1]; approaches 0 when deeply buried inside large icon/widget zone. */
+  scaleFactor: number;
+  /** True when the tree is shifted or shrunk to avoid a desktop icon/widget. */
+  affected: boolean;
+  /** True when deeply covered and tucked cleanly into an open meadow clearing. */
+  hidden: boolean;
+}
+
+export interface WorldPointIconClearance {
+  clear: boolean;
+  insideFootprint: boolean;
+  minNormalizedDist: number;
+  blockingFootprintId: string | null;
+}
+
+export interface FootprintProjectionOptions {
+  /** Include bottom/side Dock rectangles in ground projection (default false to avoid clearing full screen edge). */
+  includeDock?: boolean;
+  /** Clamp maximum half-extent in meters to prevent extreme grazing-angle horizon stretch (default 16). */
+  maxHalfExtent?: number;
+  /** Minimum half-extent in meters for small desktop file icons (default 1.05). */
+  minHalfExtent?: number;
+}
+
+function getWorldFootprintMargin(kind: DesktopObstacleKind): number {
+  if (kind === 'widget' || kind === 'window') return 1.45;
+  if (kind === 'dock') return 0.9;
+  return 1.15;
+}
+
+/**
+ * Unprojects normalized desktop obstacle rectangles (files, folders, widgets, windows;
+ * skipping ultra-thin top `menubar`) onto the 3D ground plane using the active top-down
+ * camera's screen-UV-to-ground ray projector.
+ */
+export function projectDesktopObstaclesToWorldFootprints(
+  rawObstacles: ReadonlyArray<DesktopObstacleRect>,
+  projectUvToGround: ScreenUvToGroundRayProjector,
+  options: FootprintProjectionOptions = {},
+): WorldObstacleFootprint[] {
+  const obstacles = sanitizeDesktopObstacles(rawObstacles);
+  if (obstacles.length === 0) return [];
+
+  const includeDock = options.includeDock ?? false;
+  const maxHalfExtent =
+    typeof options.maxHalfExtent === 'number' && Number.isFinite(options.maxHalfExtent)
+      ? Math.max(2, options.maxHalfExtent)
+      : 16;
+  const minHalfExtent =
+    typeof options.minHalfExtent === 'number' && Number.isFinite(options.minHalfExtent)
+      ? Math.max(0.35, options.minHalfExtent)
+      : 1.05;
+
+  const footprints: WorldObstacleFootprint[] = [];
+
+  for (let i = 0; i < obstacles.length; i++) {
+    const obs = obstacles[i];
+    // Always skip top menubar so distant upper-edge forest stays intact
+    if (obs.kind === 'menubar') continue;
+    if (obs.kind === 'dock' && !includeDock) continue;
+
+    const u0 = obs.x;
+    const v0 = obs.y;
+    const u1 = obs.x + obs.width;
+    const v1 = obs.y + obs.height;
+    const uc = (u0 + u1) * 0.5;
+    const vc = (v0 + v1) * 0.5;
+
+    const centerHit = projectUvToGround(uc, vc);
+    if (!centerHit || !Number.isFinite(centerHit.x) || !Number.isFinite(centerHit.z)) {
+      continue;
+    }
+
+    const cornerCoords: Array<[number, number]> = [
+      [u0, v0],
+      [u1, v0],
+      [u0, v1],
+      [u1, v1],
+    ];
+
+    let minX = centerHit.x;
+    let maxX = centerHit.x;
+    let minZ = centerHit.z;
+    let maxZ = centerHit.z;
+    let validCorners = 0;
+
+    for (let c = 0; c < cornerCoords.length; c++) {
+      const hit = projectUvToGround(cornerCoords[c][0], cornerCoords[c][1]);
+      if (!hit || !Number.isFinite(hit.x) || !Number.isFinite(hit.z)) continue;
+      // Reject wildly stretched grazing corner rays far from center hit
+      if (
+        Math.abs(hit.x - centerHit.x) > maxHalfExtent * 2.2 ||
+        Math.abs(hit.z - centerHit.z) > maxHalfExtent * 2.2
+      ) {
+        continue;
+      }
+      if (hit.x < minX) minX = hit.x;
+      if (hit.x > maxX) maxX = hit.x;
+      if (hit.z < minZ) minZ = hit.z;
+      if (hit.z > maxZ) maxZ = hit.z;
+      validCorners++;
+    }
+
+    const worldCenterX = validCorners >= 2 ? (minX + maxX) * 0.5 : centerHit.x;
+    const worldCenterZ = validCorners >= 2 ? (minZ + maxZ) * 0.5 : centerHit.z;
+    const rawRx = validCorners >= 2 ? (maxX - minX) * 0.5 : minHalfExtent * 1.25;
+    const rawRz = validCorners >= 2 ? (maxZ - minZ) * 0.5 : minHalfExtent * 1.25;
+
+    const radiusX = clamp(rawRx, minHalfExtent, maxHalfExtent);
+    const radiusZ = clamp(rawRz, minHalfExtent, maxHalfExtent);
+    const margin = getWorldFootprintMargin(obs.kind);
+    const boundingRadius = Math.max(radiusX, radiusZ) + margin;
+
+    footprints.push({
+      id: obs.id,
+      kind: obs.kind,
+      label: obs.label,
+      x: worldCenterX,
+      z: worldCenterZ,
+      radiusX,
+      radiusZ,
+      margin,
+      boundingRadius,
+    });
+  }
+
+  return footprints;
+}
+
+function footprintEllipticalNormDist(
+  x: number,
+  z: number,
+  fp: WorldObstacleFootprint,
+  extraRadius: number,
+): number {
+  const rx = Math.max(0.25, fp.radiusX + fp.margin + extraRadius);
+  const rz = Math.max(0.25, fp.radiusZ + fp.margin + extraRadius);
+  return Math.hypot((x - fp.x) / rx, (z - fp.z) / rz);
+}
+
+function deterministicTreeFallbackAngle(x: number, z: number): number {
+  const hash = Math.sin(x * 12.9898 + z * 78.233) * 43758.5453;
+  return (hash - Math.floor(hash)) * Math.PI * 2;
+}
+
+export interface TreeAvoidanceOptions {
+  /** Returns true for invalid ground targets (e.g. inside or too close to the pond). */
+  isBlockedGround?: (x: number, z: number) => boolean;
+  /** Maximum lateral displacement in meters before falling back to smooth tucking/shrinking. */
+  maxPushDistance?: number;
+}
+
+const TREE_PUSH_ANGLE_OFFSETS = [0, 0.48, -0.48, 0.98, -0.98, 1.52, -1.52, 2.15, -2.15];
+
+/**
+ * Computes how a single woodland tree or bush at `(baseX, baseZ)` yields to desktop icon/widget
+ * ground footprints:
+ * - Outside all footprints: unchanged (`offset = 0`, `scaleFactor = 1`).
+ * - Shallow intrusion near footprint perimeter: softly pushes radially to the nearest clear
+ *   non-pond meadow spot that does not collide with any other footprint.
+ * - Deeply covered beneath a large icon cluster or widget (or boxed in by pond/other icons):
+ *   smoothly shrinks (`scaleFactor -> 0`) so desktop icons rest over a clean, calm grass clearing
+ *   and regrows smoothly once the icon moves away.
+ */
+export function computeTreeAvoidanceTransform(
+  baseX: number,
+  baseZ: number,
+  treeRadius: number,
+  footprints: ReadonlyArray<WorldObstacleFootprint>,
+  options: TreeAvoidanceOptions = {},
+): TreeAvoidanceTransform {
+  if (
+    !Number.isFinite(baseX) ||
+    !Number.isFinite(baseZ) ||
+    footprints.length === 0
+  ) {
+    return {
+      offsetX: 0,
+      offsetZ: 0,
+      scaleFactor: 1,
+      affected: false,
+      hidden: false,
+    };
+  }
+
+  const safeTreeRadius = Number.isFinite(treeRadius) ? Math.max(0.2, treeRadius) : 0.9;
+  const maxPushDistance =
+    typeof options.maxPushDistance === 'number' && Number.isFinite(options.maxPushDistance)
+      ? Math.max(1.2, options.maxPushDistance)
+      : Math.max(4.8, safeTreeRadius * 3.8);
+
+  let worstFp: WorldObstacleFootprint | null = null;
+  let minNormDist = Infinity;
+
+  for (let i = 0; i < footprints.length; i++) {
+    const fp = footprints[i];
+    const norm = footprintEllipticalNormDist(baseX, baseZ, fp, safeTreeRadius);
+    if (norm < minNormDist) {
+      minNormDist = norm;
+      worstFp = fp;
+    }
+  }
+
+  if (!worstFp || minNormDist >= 1.0) {
+    return {
+      offsetX: 0,
+      offsetZ: 0,
+      scaleFactor: 1,
+      affected: false,
+      hidden: false,
+    };
+  }
+
+  // Deep inside a large footprint -> smoothly tuck away into an open lawn clearing
+  const fpMaxSemi = Math.max(worstFp.radiusX, worstFp.radiusZ);
+  const deepInLargeZone = minNormDist < 0.44 && fpMaxSemi >= 2.4;
+
+  if (!deepInLargeZone) {
+    const rx = Math.max(0.25, worstFp.radiusX + worstFp.margin + safeTreeRadius);
+    const rz = Math.max(0.25, worstFp.radiusZ + worstFp.margin + safeTreeRadius);
+    const dx = baseX - worstFp.x;
+    const dz = baseZ - worstFp.z;
+    const baseAngle =
+      Math.hypot(dx, dz) > 0.08
+        ? Math.atan2(dz / rz, dx / rx)
+        : deterministicTreeFallbackAngle(baseX, baseZ);
+
+    const targetNorm = 1.08;
+    let bestCandX = 0;
+    let bestCandZ = 0;
+    let bestPushDist = Infinity;
+    let foundPush = false;
+
+    for (let aIdx = 0; aIdx < TREE_PUSH_ANGLE_OFFSETS.length; aIdx++) {
+      const ang = baseAngle + TREE_PUSH_ANGLE_OFFSETS[aIdx];
+      const candX = worstFp.x + Math.cos(ang) * rx * targetNorm;
+      const candZ = worstFp.z + Math.sin(ang) * rz * targetNorm;
+      const pushDist = Math.hypot(candX - baseX, candZ - baseZ);
+      if (pushDist > maxPushDistance || pushDist >= bestPushDist) continue;
+      if (options.isBlockedGround && options.isBlockedGround(candX, candZ)) continue;
+
+      let overlapsAny = false;
+      for (let j = 0; j < footprints.length; j++) {
+        if (footprintEllipticalNormDist(candX, candZ, footprints[j], safeTreeRadius * 0.85) < 0.97) {
+          overlapsAny = true;
+          break;
+        }
+      }
+      if (!overlapsAny) {
+        bestCandX = candX;
+        bestCandZ = candZ;
+        bestPushDist = pushDist;
+        foundPush = true;
+      }
+    }
+
+    if (foundPush) {
+      return {
+        offsetX: bestCandX - baseX,
+        offsetZ: bestCandZ - baseZ,
+        scaleFactor: 1,
+        affected: true,
+        hidden: false,
+      };
+    }
+  }
+
+  // Fallback: smooth tucking scaleFactor -> 0 in core, gentle smoothstep near edge
+  const deepCore = 0.64;
+  let scaleFactor = 0;
+  if (minNormDist > deepCore) {
+    const t = clamp((minNormDist - deepCore) / (1.0 - deepCore), 0, 1);
+    const smooth = t * t * (3 - 2 * t);
+    scaleFactor = Math.round(smooth * 0.52 * 1000) / 1000;
+  }
+
+  return {
+    offsetX: 0,
+    offsetZ: 0,
+    scaleFactor,
+    affected: true,
+    hidden: scaleFactor < 0.08,
+  };
+}
+
+/**
+ * Evaluates whether a world-space point `(x, z)` is clear of all projected desktop icon
+ * and widget footprints.
+ */
+export function evaluateWorldPointIconClearance(
+  x: number,
+  z: number,
+  footprints: ReadonlyArray<WorldObstacleFootprint>,
+  extraMargin = 0.45,
+): WorldPointIconClearance {
+  if (!Number.isFinite(x) || !Number.isFinite(z)) {
+    return {
+      clear: false,
+      insideFootprint: true,
+      minNormalizedDist: 0,
+      blockingFootprintId: null,
+    };
+  }
+  if (footprints.length === 0) {
+    return {
+      clear: true,
+      insideFootprint: false,
+      minNormalizedDist: Infinity,
+      blockingFootprintId: null,
+    };
+  }
+
+  const safeMargin = Number.isFinite(extraMargin) ? Math.max(0, extraMargin) : 0.45;
+  let minNorm = Infinity;
+  let blockingId: string | null = null;
+
+  for (let i = 0; i < footprints.length; i++) {
+    const fp = footprints[i];
+    const norm = footprintEllipticalNormDist(x, z, fp, safeMargin);
+    if (norm < minNorm) {
+      minNorm = norm;
+      if (norm < 1.0) {
+        blockingId = fp.id;
+      }
+    }
+  }
+
+  const inside = minNorm < 1.0;
+  return {
+    clear: !inside,
+    insideFootprint: inside,
+    minNormalizedDist: minNorm,
+    blockingFootprintId: inside ? blockingId : null,
+  };
+}
+
+export interface AnimalEscapeTargetOptions {
+  /** Extra clearance buffer around icon footprints for animal navigation (default 0.65). */
+  extraMargin?: number;
+  /** Optional curated scenic candidates to evaluate alongside radial escape samples. */
+  extraCandidates?: ReadonlyArray<{ x: number; z: number }>;
+  /** Deterministic angle jitter offset in radians. */
+  phaseOffset?: number;
+}
+
+/**
+ * Computes a clean, valid world-space escape target `(x, z)` for an animal currently located
+ * beneath (or walking toward) a projected desktop icon/widget footprint.
+ */
+export function computeAnimalIconEscapeTarget(
+  originX: number,
+  originZ: number,
+  footprints: ReadonlyArray<WorldObstacleFootprint>,
+  validator: (x: number, z: number) => boolean,
+  options: AnimalEscapeTargetOptions = {},
+): { x: number; z: number } | null {
+  if (!Number.isFinite(originX) || !Number.isFinite(originZ)) return null;
+  const extraMargin =
+    typeof options.extraMargin === 'number' && Number.isFinite(options.extraMargin)
+      ? Math.max(0, options.extraMargin)
+      : 0.65;
+  const phaseOffset =
+    typeof options.phaseOffset === 'number' && Number.isFinite(options.phaseOffset)
+      ? options.phaseOffset
+      : 0;
+
+  // Determine preferred escape direction away from the nearest blocking footprint center
+  let escapeYaw = phaseOffset;
+  if (footprints.length > 0) {
+    let nearestFp = footprints[0];
+    let bestNorm = Infinity;
+    for (let i = 0; i < footprints.length; i++) {
+      const norm = footprintEllipticalNormDist(originX, originZ, footprints[i], extraMargin);
+      if (norm < bestNorm) {
+        bestNorm = norm;
+        nearestFp = footprints[i];
+      }
+    }
+    const dx = originX - nearestFp.x;
+    const dz = originZ - nearestFp.z;
+    if (Math.hypot(dx, dz) > 0.15) {
+      escapeYaw = Math.atan2(dz, dx);
+    }
+  }
+
+  const candidates: Array<{ x: number; z: number }> = [];
+  const distances = [3.4, 5.8, 8.6, 12.2, 16.0];
+  const angleSteps = 12;
+
+  for (let dIdx = 0; dIdx < distances.length; dIdx++) {
+    const dist = distances[dIdx];
+    for (let aIdx = 0; aIdx < angleSteps; aIdx++) {
+      // Interleave left/right angles starting from direct outward escapeYaw
+      const ringOffset =
+        aIdx === 0
+          ? 0
+          : (aIdx % 2 === 1 ? 1 : -1) * Math.ceil(aIdx / 2) * ((Math.PI * 2) / angleSteps);
+      const ang = escapeYaw + ringOffset;
+      candidates.push({
+        x: originX + Math.cos(ang) * dist,
+        z: originZ + Math.sin(ang) * dist,
+      });
+    }
+  }
+
+  if (options.extraCandidates) {
+    for (let i = 0; i < options.extraCandidates.length; i++) {
+      candidates.push(options.extraCandidates[i]);
+    }
+  }
+
+  let bestSpot: { x: number; z: number } | null = null;
+  let bestScore = -Infinity;
+
+  for (let i = 0; i < candidates.length; i++) {
+    const cand = candidates[i];
+    if (!Number.isFinite(cand.x) || !Number.isFinite(cand.z)) continue;
+    if (!validator(cand.x, cand.z)) continue;
+
+    const clearance = evaluateWorldPointIconClearance(
+      cand.x,
+      cand.z,
+      footprints,
+      extraMargin,
+    );
+    if (!clearance.clear) continue;
+
+    const distFromOrigin = Math.hypot(cand.x - originX, cand.z - originZ);
+    // Prefer comfortable nearby escape spots (4..10m away) with strong clearance margin
+    const clearanceBonus = Math.min(1.6, clearance.minNormalizedDist - 1.0) * 3.0;
+    const distPenalty = Math.abs(distFromOrigin - 6.2) * 0.22;
+    const score = clearanceBonus - distPenalty;
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestSpot = cand;
+    }
+  }
+
+  return bestSpot;
+}
+
+/**
+ * Converts projected desktop icon footprints into compact circular navigation obstacles
+ * so ground animals naturally curve around desktop icon zones during normal roaming.
+ */
+export function footprintsToAnimalObstacles(
+  footprints: ReadonlyArray<WorldObstacleFootprint>,
+  maxRadius = 6.2,
+): Array<{ x: number; z: number; radius: number }> {
+  const out: Array<{ x: number; z: number; radius: number }> = [];
+  for (let i = 0; i < footprints.length; i++) {
+    const fp = footprints[i];
+    // Cap radius so an oversized widget circle doesn't trap animals; fine checks use exact ellipses
+    const radius = clamp(
+      Math.min(fp.radiusX, fp.radiusZ) + fp.margin * 0.65,
+      0.85,
+      maxRadius,
+    );
+    out.push({ x: fp.x, z: fp.z, radius });
+  }
+  return out;
+}

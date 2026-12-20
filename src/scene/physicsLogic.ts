@@ -173,6 +173,100 @@ export function getCameraPresetForTerrain(
   return result;
 }
 
+export const TOP_DOWN_PITCH_MIN = 35;
+export const TOP_DOWN_PITCH_MAX = 85;
+export const TOP_DOWN_PITCH_DEFAULT = 62;
+export const TOP_DOWN_YAW_MIN = 0;
+export const TOP_DOWN_YAW_MAX = 360;
+export const TOP_DOWN_YAW_DEFAULT = 0;
+export const TOP_DOWN_ZOOM_MIN = 0.65;
+export const TOP_DOWN_ZOOM_MAX = 1.65;
+export const TOP_DOWN_ZOOM_DEFAULT = 1.0;
+
+export interface TopDownCameraPose {
+  position: [number, number, number];
+  target: [number, number, number];
+  pitchDeg: number;
+  yawDeg: number;
+  zoom: number;
+  distance: number;
+}
+
+export function clampTopDownCameraParams(
+  pitchDeg: number,
+  yawDeg: number,
+  zoom: number,
+): { pitchDeg: number; yawDeg: number; zoom: number } {
+  const safePitch = Number.isFinite(pitchDeg)
+    ? Math.max(TOP_DOWN_PITCH_MIN, Math.min(TOP_DOWN_PITCH_MAX, pitchDeg))
+    : TOP_DOWN_PITCH_DEFAULT;
+  const safeYaw = Number.isFinite(yawDeg)
+    ? yawDeg === 360
+      ? 360
+      : ((yawDeg % 360) + 360) % 360
+    : TOP_DOWN_YAW_DEFAULT;
+  const safeZoom = Number.isFinite(zoom)
+    ? Math.max(TOP_DOWN_ZOOM_MIN, Math.min(TOP_DOWN_ZOOM_MAX, zoom))
+    : TOP_DOWN_ZOOM_DEFAULT;
+  return {
+    pitchDeg: safePitch,
+    yawDeg: safeYaw,
+    zoom: safeZoom,
+  };
+}
+
+/**
+ * Computes a spherical top-down / bird's-eye camera pose centered over the living
+ * storybook woodland, pond, lone tree, and roaming animals.
+ *
+ * - `pitchDeg` (35°..85°): elevation angle from ground plane (35° oblique overlook -> 85° near-vertical top-down).
+ * - `yawDeg` (0°..360°): horizontal azimuth orbiting around the forest center (0° looks North from +Z toward -Z).
+ * - `zoom` (0.65..1.65): viewing distance multiplier (0.65 closer canopy detail, 1.0 balanced desktop view, 1.65 wide aerial view).
+ */
+export function computeTopDownCameraPose(
+  pitchDeg: number = TOP_DOWN_PITCH_DEFAULT,
+  yawDeg: number = TOP_DOWN_YAW_DEFAULT,
+  zoom: number = TOP_DOWN_ZOOM_DEFAULT,
+  terrain: 'valley' | 'highland' | 'plains' = 'valley',
+  worldAreaScale = 1.0,
+): TopDownCameraPose {
+  const clamped = clampTopDownCameraParams(pitchDeg, yawDeg, zoom);
+  const safeArea = Number.isFinite(worldAreaScale)
+    ? Math.max(1.0, Math.min(4.0, worldAreaScale))
+    : 1.0;
+
+  let target: [number, number, number] = [1.0, 6.2, -6.0];
+  let baseDistance = 28.5;
+  if (terrain === 'highland') {
+    target = [-1.5, 9.6, -7.5];
+    baseDistance = 29.0;
+  } else if (terrain === 'plains') {
+    target = [0.4, 5.8, -6.0];
+    baseDistance = 28.0;
+  }
+
+  const areaDistanceBoost = 1.0 + (Math.sqrt(safeArea) - 1.0) * 0.44;
+  const distance = baseDistance * areaDistanceBoost * clamped.zoom;
+
+  const pitchRad = (clamped.pitchDeg * Math.PI) / 180;
+  const yawRad = (clamped.yawDeg * Math.PI) / 180;
+  const horizDist = distance * Math.cos(pitchRad);
+  const vertDist = distance * Math.sin(pitchRad);
+
+  const posX = target[0] + Math.sin(yawRad) * horizDist;
+  const posY = target[1] + vertDist;
+  const posZ = target[2] + Math.cos(yawRad) * horizDist;
+
+  return {
+    position: [posX, posY, posZ],
+    target,
+    pitchDeg: clamped.pitchDeg,
+    yawDeg: clamped.yawDeg,
+    zoom: clamped.zoom,
+    distance,
+  };
+}
+
 /**
  * Advances a 1D second-order damped spring toward a target.
  */
@@ -797,11 +891,16 @@ export interface SunShadowRig {
 export function computeSunShadowRig(
   sunDirection: Vec3,
   focusCenter?: { x: number; y: number; z: number },
+  halfExtentOverride?: number,
 ): SunShadowRig {
   const target: Vec3 = focusCenter
     ? { x: focusCenter.x, y: focusCenter.y, z: focusCenter.z }
     : { x: 0, y: 9.0, z: -20.0 };
   const sunDistance = 112;
+  const halfExtent =
+    typeof halfExtentOverride === 'number' && Number.isFinite(halfExtentOverride)
+      ? Math.max(48, Math.min(115, halfExtentOverride))
+      : 68;
   return {
     target,
     position: {
@@ -809,9 +908,9 @@ export function computeSunShadowRig(
       y: target.y + sunDirection.y * sunDistance,
       z: target.z + sunDirection.z * sunDistance,
     },
-    halfExtent: 68,
+    halfExtent,
     near: 10,
-    far: 235,
+    far: 245,
   };
 }
 

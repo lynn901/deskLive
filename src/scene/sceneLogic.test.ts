@@ -61,6 +61,11 @@ import {
   computeSunShadowRig,
   computeMoonPhaseAppearance,
   computeWeatherAtmosphere,
+  computeTopDownCameraPose,
+  clampTopDownCameraParams,
+  TOP_DOWN_PITCH_DEFAULT,
+  TOP_DOWN_YAW_DEFAULT,
+  TOP_DOWN_ZOOM_DEFAULT,
   stepFallingApplePhysics,
   computeFallenAppleRotState,
   stepSnowAccumulation,
@@ -172,19 +177,29 @@ import {
 } from './realEnvLogic';
 import {
   DESKTOP_SIMULATION_PRESETS,
+  computeAnimalIconEscapeTarget,
   computeDesktopAvoidanceLayout,
   computeSafeCompositionZone,
+  computeTreeAvoidanceTransform,
   computeUiSafeMargins,
   evaluateScreenVisibilityAtNdc,
+  evaluateWorldPointIconClearance,
+  footprintsToAnimalObstacles,
   getDesktopSimulationPreset,
   ndcToScreenUv,
   pickBestVisibleWorldTarget,
+  projectDesktopObstaclesToWorldFootprints,
   sanitizeDesktopObstacles,
   type DesktopObstacleRect,
+  type WorldObstacleFootprint,
 } from './desktopAvoidanceLogic';
 import {
+  DEFAULT_DESKTOP_SETTINGS,
+  detectDesktopSurface,
   formatSyncTimestamp,
+  isMenuBarSurface,
   parseHostToWebMessage,
+  sanitizeDesktopSettings,
 } from '../desktop/macosBridge';
 import {
   computeSoundscapeMix,
@@ -4173,7 +4188,7 @@ test('animal screen visibility evaluation and UI safe margins steer clear of des
   assert.ok(leftDockMargins.headerLeftPx >= 100);
 });
 
-test('DESKLIVE_* environment variables, terrain recommendation, POSIX shell escaping, and bridge message parser conform to Contract v1', () => {
+test('DESKLIVE_* environment variables, terrain recommendation, POSIX shell escaping, and bridge message parser conform to Contract v2', () => {
   // 1. Terrain recommendation by elevation
   assert.equal(
     recommendTerrainPresetForLocation({ elevationM: 1850, latitude: 25.04, longitude: 102.71 }),
@@ -4254,15 +4269,43 @@ test('DESKLIVE_* environment variables, terrain recommendation, POSIX shell esca
     assert.match(line, /^export [A-Z_][A-Z0-9_]*='.*'$/);
   }
 
-  // 4. Bridge message parser accepts Contract v1 envelopes (object or JSON string) and drops invalid input
-  const parsedMode = parseHostToWebMessage(
+  // 4. Bridge message parser accepts Contract v2 envelopes (object or JSON string) and drops invalid input
+  const parsedSettings = parseHostToWebMessage(
     JSON.stringify({
+      type: 'desktop-settings',
+      payload: {
+        cameraPitchDeg: 72,
+        cameraYawDeg: 45,
+        cameraZoom: 1.25,
+        terrainPreset: 'highland',
+        autoTerrainPreset: false,
+        worldAreaScale: 2.0,
+        avoidanceEnabled: true,
+        debugOverlay: true,
+        audioEnabled: true,
+        audioVolume: 0.6,
+      },
+    }),
+  );
+  assert.ok(parsedSettings !== null && parsedSettings.type === 'desktop-settings');
+  assert.equal(parsedSettings.payload.cameraPitchDeg, 72);
+  assert.equal(parsedSettings.payload.cameraYawDeg, 45);
+  assert.equal(parsedSettings.payload.cameraZoom, 1.25);
+  assert.equal(parsedSettings.payload.terrainPreset, 'highland');
+  assert.equal(parsedSettings.payload.autoTerrainPreset, false);
+  assert.equal(parsedSettings.payload.worldAreaScale, 2.0);
+  assert.equal(parsedSettings.payload.avoidanceEnabled, true);
+  assert.equal(parsedSettings.payload.debugOverlay, true);
+  assert.equal(parsedSettings.payload.audioEnabled, true);
+  assert.equal(parsedSettings.payload.audioVolume, 0.6);
+  // Deprecated v1 desktop-mode and unknown types are rejected cleanly
+  assert.equal(
+    parseHostToWebMessage({
       type: 'desktop-mode',
       payload: { mode: 'wallpaper', avoidanceEnabled: true, debugOverlay: false },
     }),
+    null,
   );
-  assert.ok(parsedMode !== null && parsedMode.type === 'desktop-mode');
-  assert.equal(parsedMode.payload.mode, 'wallpaper');
   assert.equal(parseHostToWebMessage({ type: 'unknown-msg', payload: {} }), null);
   assert.equal(parseHostToWebMessage('not-json'), null);
 
@@ -4279,6 +4322,250 @@ test('DESKLIVE_* environment variables, terrain recommendation, POSIX shell esca
   assert.equal(formatSyncTimestamp(undefined), null);
   assert.equal(formatSyncTimestamp(Number.NaN), null);
   assert.equal(formatSyncTimestamp('   '), null);
+});
+
+test('Controllable top-down aerial camera computes valid spherical poses across pitch, yaw, zoom, and terrains', () => {
+  const def = computeTopDownCameraPose();
+  assert.equal(def.pitchDeg, TOP_DOWN_PITCH_DEFAULT);
+  assert.equal(def.yawDeg, TOP_DOWN_YAW_DEFAULT);
+  assert.equal(def.zoom, TOP_DOWN_ZOOM_DEFAULT);
+  assert.ok(def.position[1] > def.target[1] + 24, 'default 62 deg pose must look steeply downward');
+  assert.ok(def.position[2] > def.target[2], 'yaw 0 deg should position camera south (+Z) looking north');
+
+  // Higher pitch increases elevation and shrinks horizontal radius monotonically
+  const lowPitch = computeTopDownCameraPose(35, 0, 1.0, 'valley', 1.0);
+  const midPitch = computeTopDownCameraPose(62, 0, 1.0, 'valley', 1.0);
+  const highPitch = computeTopDownCameraPose(85, 0, 1.0, 'valley', 1.0);
+  assert.ok(highPitch.position[1] > midPitch.position[1] && midPitch.position[1] > lowPitch.position[1]);
+  const rLow = Math.hypot(lowPitch.position[0] - lowPitch.target[0], lowPitch.position[2] - lowPitch.target[2]);
+  const rHigh = Math.hypot(highPitch.position[0] - highPitch.target[0], highPitch.position[2] - highPitch.target[2]);
+  assert.ok(rLow > rHigh * 5, '85 deg pitch should be nearly overhead');
+
+  // Horizontal yaw orbits cleanly at constant distance around target
+  const yaw0 = computeTopDownCameraPose(62, 0, 1.0, 'valley', 1.0);
+  const yaw90 = computeTopDownCameraPose(62, 90, 1.0, 'valley', 1.0);
+  const yaw180 = computeTopDownCameraPose(62, 180, 1.0, 'valley', 1.0);
+  const yaw270 = computeTopDownCameraPose(62, 270, 1.0, 'valley', 1.0);
+  assert.ok(Math.abs(yaw0.position[1] - yaw90.position[1]) < 1e-6);
+  assert.ok(yaw90.position[0] > yaw90.target[0] + 10);
+  assert.ok(yaw180.position[2] < yaw180.target[2] - 10);
+  assert.ok(yaw270.position[0] < yaw270.target[0] - 10);
+
+  // Zoom scales viewing distance monotonically and clamps extreme/NaN inputs safely
+  const closeZoom = computeTopDownCameraPose(62, 0, 0.65, 'plains', 1.0);
+  const wideZoom = computeTopDownCameraPose(62, 0, 1.65, 'plains', 1.0);
+  assert.ok(wideZoom.distance > closeZoom.distance * 2.2);
+
+  const clamped = clampTopDownCameraParams(120, -45, 9.9);
+  assert.equal(clamped.pitchDeg, 85);
+  assert.equal(clamped.yawDeg, 315);
+  assert.equal(clamped.zoom, 1.65);
+
+  const clampedLow = clampTopDownCameraParams(10, Number.NaN, 0.1);
+  assert.equal(clampedLow.pitchDeg, 35);
+  assert.equal(clampedLow.yawDeg, TOP_DOWN_YAW_DEFAULT);
+  assert.equal(clampedLow.zoom, 0.65);
+
+  // Larger worldAreaScale gently increases aerial viewing distance
+  const area1 = computeTopDownCameraPose(62, 0, 1.0, 'highland', 1.0);
+  const area4 = computeTopDownCameraPose(62, 0, 1.0, 'highland', 4.0);
+  assert.ok(area4.distance > area1.distance * 1.3);
+});
+
+test('Desktop obstacle world footprints, tree avoidance (edge push vs deep tuck, never pond), and animal escape', () => {
+  // Linear top-down screen UV -> world ground mapping: u in [0..1] -> x in [-30..30], v in [0..1] -> z in [-24..24]
+  const linearProjector = (u: number, v: number) => ({
+    x: (u - 0.5) * 60,
+    z: (v - 0.5) * 48,
+  });
+
+  const obstacles: DesktopObstacleRect[] = [
+    { id: 'bar', kind: 'menubar', x: 0, y: 0, width: 1, height: 0.032 },
+    { id: 'dock', kind: 'dock', x: 0.25, y: 0.92, width: 0.5, height: 0.08 },
+    { id: 'file-1', kind: 'file', label: 'note.md', x: 0.72, y: 0.35, width: 0.08, height: 0.1 },
+    { id: 'widget-1', kind: 'widget', label: 'Calendar', x: 0.1, y: 0.15, width: 0.24, height: 0.28 },
+  ];
+
+  // 1. Projection keeps file/folder/widget/window and filters menubar (and dock by default)
+  const footprints = projectDesktopObstaclesToWorldFootprints(obstacles, linearProjector);
+  assert.equal(footprints.length, 2);
+  assert.equal(footprints[0].id, 'file-1');
+  assert.equal(footprints[1].id, 'widget-1');
+  // file-1 center UV = (0.76, 0.40) -> world (15.6, -4.8)
+  assert.ok(Math.abs(footprints[0].x - 15.6) < 0.05);
+  assert.ok(Math.abs(footprints[0].z - -4.8) < 0.05);
+  assert.ok(footprints[1].radiusX > footprints[0].radiusX);
+  assert.ok(footprints[1].radiusZ > footprints[0].radiusZ);
+
+  // Handles null ray hits without NaN
+  const nullFootprints = projectDesktopObstaclesToWorldFootprints(obstacles, () => null);
+  assert.equal(nullFootprints.length, 0);
+
+  // 2. Tree far outside all footprints stays completely untouched
+  const clearTree = computeTreeAvoidanceTransform(0, 12, 1.0, footprints);
+  assert.equal(clearTree.affected, false);
+  assert.equal(clearTree.hidden, false);
+  assert.equal(clearTree.offsetX, 0);
+  assert.equal(clearTree.offsetZ, 0);
+  assert.equal(clearTree.scaleFactor, 1);
+
+  // 3. Tree near the perimeter of a small file icon pushes smoothly outside without hiding
+  const fileFp = footprints[0];
+  const edgeTreeX = fileFp.x + (fileFp.radiusX + fileFp.margin) * 0.85;
+  const edgeTreeZ = fileFp.z;
+  const edgeRes = computeTreeAvoidanceTransform(edgeTreeX, edgeTreeZ, 0.9, footprints);
+  assert.equal(edgeRes.affected, true);
+  assert.equal(edgeRes.hidden, false);
+  assert.equal(edgeRes.scaleFactor, 1);
+  assert.ok(edgeRes.offsetX > 0.2, 'tree on +X rim should push outward in +X direction');
+  const pushedClearance = evaluateWorldPointIconClearance(
+    edgeTreeX + edgeRes.offsetX,
+    edgeTreeZ + edgeRes.offsetZ,
+    footprints,
+    0,
+  );
+  assert.equal(pushedClearance.clear, true, 'pushed tree must land outside icon footprint');
+
+  // 4. Tree near pond must NEVER be pushed into the pond
+  setActiveTerrainPreset('valley');
+  setActiveWorldAreaScale(1.0);
+  const pondSideFp: WorldObstacleFootprint = {
+    id: 'near-pond-icon',
+    kind: 'folder',
+    x: POND_CENTER.x - 4.2,
+    z: POND_CENTER.z,
+    radiusX: 1.6,
+    radiusZ: 1.6,
+    margin: 1.15,
+    boundingRadius: 2.75,
+  };
+  const treeBetweenIconAndPondX = POND_CENTER.x - 2.3;
+  const treeBetweenIconAndPondZ = POND_CENTER.z;
+  const pondSafeRes = computeTreeAvoidanceTransform(
+    treeBetweenIconAndPondX,
+    treeBetweenIconAndPondZ,
+    0.9,
+    [pondSideFp],
+    { isBlockedGround: (x, z) => isNearPond(x, z, 1.5) },
+  );
+  assert.equal(pondSafeRes.affected, true);
+  if (!pondSafeRes.hidden) {
+    const destX = treeBetweenIconAndPondX + pondSafeRes.offsetX;
+    const destZ = treeBetweenIconAndPondZ + pondSafeRes.offsetZ;
+    assert.equal(
+      isNearPond(destX, destZ, 1.5),
+      false,
+      'avoiding tree must never be pushed into the pond',
+    );
+  }
+
+  // 5. Tree deeply centered inside a large widget smoothly tucks away (scaleFactor -> 0)
+  const widgetFp = footprints[1];
+  const deepRes = computeTreeAvoidanceTransform(widgetFp.x, widgetFp.z, 1.0, footprints);
+  assert.equal(deepRes.affected, true);
+  assert.equal(deepRes.hidden, true);
+  assert.equal(deepRes.scaleFactor, 0);
+  assert.equal(deepRes.offsetX, 0);
+  assert.equal(deepRes.offsetZ, 0);
+
+  // 6. Animal footprint clearance evaluation & escape target selection
+  const insideEval = evaluateWorldPointIconClearance(widgetFp.x + 0.5, widgetFp.z - 0.5, footprints);
+  assert.equal(insideEval.clear, false);
+  assert.equal(insideEval.insideFootprint, true);
+  assert.equal(insideEval.blockingFootprintId, 'widget-1');
+
+  const outsideEval = evaluateWorldPointIconClearance(0, 14, footprints);
+  assert.equal(outsideEval.clear, true);
+  assert.equal(outsideEval.insideFootprint, false);
+  assert.equal(outsideEval.blockingFootprintId, null);
+
+  const escapeTarget = computeAnimalIconEscapeTarget(
+    fileFp.x,
+    fileFp.z,
+    footprints,
+    (cx, cz) => !isNearPond(cx, cz, 1.6) && Math.abs(cx) < 40 && Math.abs(cz) < 40,
+  );
+  assert.ok(escapeTarget !== null, 'animal beneath icon must find a clear escape spot');
+  assert.equal(
+    evaluateWorldPointIconClearance(escapeTarget.x, escapeTarget.z, footprints, 0.5).clear,
+    true,
+    'escape target must lie cleanly outside all desktop icon footprints',
+  );
+  assert.equal(isNearPond(escapeTarget.x, escapeTarget.z, 1.6), false);
+
+  const navCircles = footprintsToAnimalObstacles(footprints);
+  assert.equal(navCircles.length, 2);
+  for (const c of navCircles) {
+    assert.ok(Number.isFinite(c.x) && Number.isFinite(c.z) && c.radius >= 0.85 && c.radius <= 6.2);
+  }
+});
+
+test('Bridge Contract v2 settings sanitization and surface=menubar/wallpaper/browser detection', () => {
+  // 1. Default settings match Contract v2 exact schema and bounds
+  assert.equal(DEFAULT_DESKTOP_SETTINGS.cameraPitchDeg, 62);
+  assert.equal(DEFAULT_DESKTOP_SETTINGS.cameraYawDeg, 0);
+  assert.equal(DEFAULT_DESKTOP_SETTINGS.cameraZoom, 1.0);
+  assert.equal(DEFAULT_DESKTOP_SETTINGS.terrainPreset, 'valley');
+  assert.equal(DEFAULT_DESKTOP_SETTINGS.autoTerrainPreset, true);
+  assert.equal(DEFAULT_DESKTOP_SETTINGS.worldAreaScale, 1.0);
+  assert.equal(DEFAULT_DESKTOP_SETTINGS.avoidanceEnabled, true);
+  assert.equal(DEFAULT_DESKTOP_SETTINGS.debugOverlay, false);
+  assert.equal(DEFAULT_DESKTOP_SETTINGS.audioEnabled, false);
+  assert.equal(DEFAULT_DESKTOP_SETTINGS.audioVolume, 0.72);
+
+  // 2. Out-of-range & invalid values are safely clamped/sanitized
+  const sanitized = sanitizeDesktopSettings({
+    cameraPitchDeg: 10,
+    cameraYawDeg: 725,
+    cameraZoom: 5.0,
+    terrainPreset: 'mars' as unknown as 'valley',
+    autoTerrainPreset: false,
+    worldAreaScale: 9.5,
+    avoidanceEnabled: false,
+    debugOverlay: true,
+    audioEnabled: true,
+    audioVolume: -0.4,
+  });
+  assert.equal(sanitized.cameraPitchDeg, 35);
+  assert.equal(sanitized.cameraYawDeg, 5);
+  assert.equal(sanitized.cameraZoom, 1.65);
+  assert.equal(sanitized.terrainPreset, 'valley');
+  assert.equal(sanitized.autoTerrainPreset, false);
+  assert.equal(sanitized.worldAreaScale, 4.0);
+  assert.equal(sanitized.avoidanceEnabled, false);
+  assert.equal(sanitized.debugOverlay, true);
+  assert.equal(sanitized.audioEnabled, true);
+  assert.equal(sanitized.audioVolume, 0);
+
+  const nanFallback = sanitizeDesktopSettings({
+    cameraPitchDeg: Number.NaN,
+    cameraYawDeg: Number.POSITIVE_INFINITY,
+    cameraZoom: Number.NaN,
+    worldAreaScale: Number.NaN,
+    audioVolume: Number.NaN,
+  });
+  assert.deepEqual(nanFallback, DEFAULT_DESKTOP_SETTINGS);
+
+  // 3. Surface detection covers URL query and window.__DESKLIVE_MACOS__.surface
+  assert.equal(detectDesktopSurface('?surface=menubar', null), 'menubar');
+  assert.equal(isMenuBarSurface('?surface=menubar', null), true);
+  assert.equal(detectDesktopSurface('?surface=wallpaper', null), 'wallpaper');
+  assert.equal(isMenuBarSurface('?surface=wallpaper', null), false);
+  assert.equal(
+    detectDesktopSurface('', { platform: 'macos', version: '2.0.0', surface: 'menubar' }),
+    'menubar',
+  );
+  assert.equal(
+    isMenuBarSurface('', { platform: 'macos', version: '2.0.0', surface: 'menubar' }),
+    true,
+  );
+  assert.equal(
+    detectDesktopSurface('', { platform: 'macos', version: '2.0.0', surface: 'wallpaper' }),
+    'wallpaper',
+  );
+  assert.equal(detectDesktopSurface('', { platform: 'macos', version: '2.0.0' }), 'wallpaper');
+  assert.equal(detectDesktopSurface('', null), 'browser');
+  assert.equal(isMenuBarSurface('', null), false);
 });
 
 

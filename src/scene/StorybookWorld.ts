@@ -15,6 +15,7 @@ import {
   WORLD_BOUNDS,
   ANIMAL_ROAM_BOUNDS,
   isInsideOpenMeadow,
+  isNearPond,
   setActiveTerrainPreset,
   setActiveWorldAreaScale,
   terrainRockSlopeFactor,
@@ -56,6 +57,11 @@ import {
 } from './ecologyLogic';
 import {
   getCameraPresetForTerrain,
+  computeTopDownCameraPose,
+  clampTopDownCameraParams,
+  TOP_DOWN_PITCH_DEFAULT,
+  TOP_DOWN_YAW_DEFAULT,
+  TOP_DOWN_ZOOM_DEFAULT,
   DEFAULT_PRECIPITATION_INTENSITY,
   GRAVITY_VALUES,
   clampPrecipitationIntensity,
@@ -192,11 +198,17 @@ import {
 } from './nocturnalLogic';
 import {
   computeDesktopAvoidanceLayout,
+  computeAnimalIconEscapeTarget,
+  computeTreeAvoidanceTransform,
   evaluateScreenVisibilityAtNdc,
+  evaluateWorldPointIconClearance,
+  footprintsToAnimalObstacles,
   pickBestVisibleWorldTarget,
+  projectDesktopObstaclesToWorldFootprints,
   type DesktopAvoidanceLayout,
   type DesktopObstacleRect,
   type ProjectedNdcPoint,
+  type WorldObstacleFootprint,
 } from './desktopAvoidanceLogic';
 import {
   buildShelterBackObstacles,
@@ -242,6 +254,9 @@ export interface WorldHudSnapshot {
   cameraTargetX: number;
   cameraTargetZ: number;
   soundscapeLabel: string;
+  avoidedTreeCount: number;
+  hiddenTreeCount: number;
+  worldFootprintCount: number;
 }
 
 interface DynamicProp {
@@ -280,6 +295,12 @@ interface DispersalCache {
   curZ: number;
   curGroundY: number;
   curYaw: number;
+  avoidOffsetX: number;
+  avoidOffsetZ: number;
+  avoidScale: number;
+  targetAvoidOffsetX: number;
+  targetAvoidOffsetZ: number;
+  targetAvoidScale: number;
 }
 
 interface EvergreenBushBatch {
@@ -653,8 +674,11 @@ export class StorybookWorld {
   private treeSwayX: SpringState = { value: 0, velocity: 0 };
   private treeSwayZ: SpringState = { value: 0, velocity: 0 };
 
-  // Smooth camera transition & woodland animal focus follow
-  private cameraPreset: CameraPresetId = 'storybook';
+  // Smooth top-down camera control & optional woodland animal focus follow
+  private cameraPreset: CameraPresetId = 'overlook';
+  private topDownPitchDeg = TOP_DOWN_PITCH_DEFAULT;
+  private topDownYawDeg = TOP_DOWN_YAW_DEFAULT;
+  private topDownZoom = TOP_DOWN_ZOOM_DEFAULT;
   private cameraTransitionActive = false;
   private animalFollowTarget: 'fox' | 'deer' | 'rabbit' | 'sparrow' | 'owl' | 'hedgehog' | null = null;
 
@@ -732,6 +756,15 @@ export class StorybookWorld {
   private hedgehogStates: HedgehogState[] = [];
   private readonly hedgehogPeerScratch: Array<{ x: number; z: number }> = [];
   private readonly animalObstacles: AnimalObstacle[] = [];
+  private shelterBackObstacles: AnimalObstacle[] = [];
+  private loneTreeAvoid = {
+    offsetX: 0,
+    offsetZ: 0,
+    scale: 1,
+    targetOffsetX: 0,
+    targetOffsetZ: 0,
+    targetScale: 1,
+  };
 
   // Pointer interaction state
   private readonly raycaster = new THREE.Raycaster();
@@ -741,18 +774,20 @@ export class StorybookWorld {
   private lastWindDragPoint: THREE.Vector3 | null = null;
   private lastWindDragTime = 0;
 
-  // Desktop obstacle avoidance state (camera.setViewOffset + animal screen-occlusion steering)
+  // Desktop obstacle avoidance state (world-space ground footprint projection + tree/animal avoidance)
   private desktopObstacles: DesktopObstacleRect[] = [];
   private desktopAvoidanceEnabled = false;
-  private targetCamViewOffsetX = 0;
-  private targetCamViewOffsetY = 0;
-  private currentCamViewOffsetX = 0;
-  private currentCamViewOffsetY = 0;
-  private hasActiveViewOffset = false;
+  private worldObstacleFootprints: WorldObstacleFootprint[] = [];
+  private avoidedTreeCount = 0;
+  private hiddenTreeCount = 0;
+  private treeAvoidanceAnimating = false;
+  private treeAvoidanceSyncAccum = 0;
+  private lastFootprintCamSignature = '';
   private animalAvoidanceTimer = 0;
   private visibleSparrowPerches: SparrowPerch[] = [];
   private visibleOwlPerches: OwlPerch[] = [];
   private readonly projScratch = new THREE.Vector3();
+  private readonly avoidRayNdc = new THREE.Vector2();
 
   // Loop & lifecycle
   private frameId = 0;
@@ -845,25 +880,27 @@ export class StorybookWorld {
       152 * this.areaBudget.fogFarScale,
     );
 
-    // 3. Camera framed for the active storybook terrain preset
+    // 3. Controllable top-down aerial camera centered on the active storybook forest
     this.camera = new THREE.PerspectiveCamera(44, width / height, 0.25, this.areaBudget.cameraFar);
-    const initialPreset = getCameraPresetForTerrain(
-      'storybook',
+    const initialTopDown = computeTopDownCameraPose(
+      this.topDownPitchDeg,
+      this.topDownYawDeg,
+      this.topDownZoom,
       this.terrainPreset,
       this.worldAreaScale,
     );
-    this.camera.position.set(...initialPreset.position);
+    this.camera.position.set(...initialTopDown.position);
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
-    this.controls.target.set(...initialPreset.target);
+    this.controls.target.set(...initialTopDown.target);
     this.controls.enableDamping = !this.isSoftwareGl;
     this.controls.dampingFactor = 0.06;
     this.controls.enablePan = true;
     this.controls.screenSpacePanning = false;
-    this.controls.minDistance = 3.6;
-    this.controls.maxDistance = this.areaBudget.controlsMaxDistance;
-    this.controls.minPolarAngle = 0.22;
-    this.controls.maxPolarAngle = Math.PI * 0.485;
+    this.controls.minDistance = 8.0;
+    this.controls.maxDistance = Math.max(this.areaBudget.controlsMaxDistance, 105);
+    this.controls.minPolarAngle = 0.05;
+    this.controls.maxPolarAngle = Math.PI * 0.44;
     this.controls.panSpeed = 0.95 + (this.areaBudget.linearScale - 1.0) * 0.32;
     this.controls.rotateSpeed = 0.78;
     this.controls.zoomSpeed = 1.15;
@@ -957,6 +994,7 @@ export class StorybookWorld {
     // 6a. Realistic species-specific ground shelters dispersed across distinct forest zones
     //     (this.valleyShelters was already computed cleanly in buildForestAndProps before wildflowers)
     const shelterObstacles = buildShelterBackObstacles(this.valleyShelters);
+    this.shelterBackObstacles = shelterObstacles;
     for (let i = 0; i < shelterObstacles.length; i++) {
       this.animalObstacles.push(shelterObstacles[i]);
     }
@@ -2165,6 +2203,12 @@ export class StorybookWorld {
             curZ: bushes[i].z,
             curGroundY: gy,
             curYaw: bushes[i].rotationY,
+            avoidOffsetX: 0,
+            avoidOffsetZ: 0,
+            avoidScale: 1,
+            targetAvoidOffsetX: 0,
+            targetAvoidOffsetZ: 0,
+            targetAvoidScale: 1,
           });
         }
       }
@@ -2214,6 +2258,12 @@ export class StorybookWorld {
             curZ: bushes[i].z,
             curGroundY: gy,
             curYaw: bushes[i].rotationY,
+            avoidOffsetX: 0,
+            avoidOffsetZ: 0,
+            avoidScale: 1,
+            targetAvoidOffsetX: 0,
+            targetAvoidOffsetZ: 0,
+            targetAvoidScale: 1,
           });
         }
       }
@@ -2300,6 +2350,12 @@ export class StorybookWorld {
             curZ: cypresses[i].z,
             curGroundY: gy,
             curYaw: baseYaw,
+            avoidOffsetX: 0,
+            avoidOffsetZ: 0,
+            avoidScale: 1,
+            targetAvoidOffsetX: 0,
+            targetAvoidOffsetZ: 0,
+            targetAvoidScale: 1,
           });
         }
       }
@@ -2383,6 +2439,12 @@ export class StorybookWorld {
             curZ: smallTrees[i].z,
             curGroundY: gy,
             curYaw: smallTrees[i].rotationY,
+            avoidOffsetX: 0,
+            avoidOffsetZ: 0,
+            avoidScale: 1,
+            targetAvoidOffsetX: 0,
+            targetAvoidOffsetZ: 0,
+            targetAvoidScale: 1,
           });
         }
       }
@@ -2435,6 +2497,12 @@ export class StorybookWorld {
             curZ: smallTrees[i].z,
             curGroundY: gy,
             curYaw: smallTrees[i].rotationY,
+            avoidOffsetX: 0,
+            avoidOffsetZ: 0,
+            avoidScale: 1,
+            targetAvoidOffsetX: 0,
+            targetAvoidOffsetZ: 0,
+            targetAvoidScale: 1,
           });
         }
       }
@@ -2540,6 +2608,12 @@ export class StorybookWorld {
             curZ: appleTrees[i].z,
             curGroundY: gy,
             curYaw: appleTrees[i].rotationY,
+            avoidOffsetX: 0,
+            avoidOffsetZ: 0,
+            avoidScale: 1,
+            targetAvoidOffsetX: 0,
+            targetAvoidOffsetZ: 0,
+            targetAvoidScale: 1,
             prevFruitDensity: -1,
             dropCursor: i % Math.max(1, this.appleFruitAnchors[av].length),
             windfallSlots,
@@ -2697,6 +2771,12 @@ export class StorybookWorld {
             curZ: willowTrees[i].z,
             curGroundY: gy,
             curYaw: willowTrees[i].rotationY,
+            avoidOffsetX: 0,
+            avoidOffsetZ: 0,
+            avoidScale: 1,
+            targetAvoidOffsetX: 0,
+            targetAvoidOffsetZ: 0,
+            targetAvoidScale: 1,
           });
         }
       }
@@ -2756,6 +2836,12 @@ export class StorybookWorld {
             curZ: sakuraTrees[i].z,
             curGroundY: gy,
             curYaw: sakuraTrees[i].rotationY,
+            avoidOffsetX: 0,
+            avoidOffsetZ: 0,
+            avoidScale: 1,
+            targetAvoidOffsetX: 0,
+            targetAvoidOffsetZ: 0,
+            targetAvoidScale: 1,
           });
         }
       }
@@ -3519,7 +3605,7 @@ export class StorybookWorld {
       _mat4.compose(_vec3, _quat, _scale);
     };
 
-    // 1A. Lush Sculpted Evergreen Woodland Bushes (dynamic compaction + generational seed dispersal!)
+    // 1A. Lush Sculpted Evergreen Woodland Bushes (dynamic compaction + generational seed dispersal + desktop icon avoidance!)
     for (const batch of this.evergreenBushBatches) {
       const { fill, outline, snagFill, snagOutline, items } = batch;
       let activeLive = 0;
@@ -3534,13 +3620,20 @@ export class StorybookWorld {
         const isDead = st.stage === 'dead_snag' || st.stage === 'fallen_log';
         if (isDead) deadSnags++;
 
+        const avoidScale = item.avoidScale;
+        if (avoidScale <= 0.025) continue;
+        const hasShift = Math.abs(item.avoidOffsetX) + Math.abs(item.avoidOffsetZ) > 0.008;
+        const rx = item.curX + item.avoidOffsetX;
+        const rz = item.curZ + item.avoidOffsetZ;
+        const rGroundY = hasShift ? groundHeightAt(rx, rz) : item.curGroundY;
+
         if (isDead && st.trunkScale > 0.04) {
-          const widthScale = Math.min(b.scaleX, b.scaleZ) * 0.88 * st.trunkScale;
-          const heightScale = b.scaleY * 1.04 * st.trunkScale;
+          const widthScale = Math.min(b.scaleX, b.scaleZ) * 0.88 * st.trunkScale * avoidScale;
+          const heightScale = b.scaleY * 1.04 * st.trunkScale * avoidScale;
           composeTilted(
-            item.curX,
-            item.curGroundY - 0.12,
-            item.curZ,
+            rx,
+            rGroundY - 0.12,
+            rz,
             item.curYaw,
             widthScale,
             heightScale,
@@ -3554,12 +3647,12 @@ export class StorybookWorld {
           snagFill.setColorAt(activeSnag, _color);
           activeSnag++;
         } else if (st.trunkScale > 0.025 && st.foliageScale > 0.025) {
-          const leafMult = st.trunkScale * st.foliageScale;
+          const leafMult = st.trunkScale * st.foliageScale * avoidScale;
           const sx = b.scaleX * leafMult;
           const sy = b.scaleY * leafMult;
           const sz = b.scaleZ * leafMult;
-          const yOffset = item.curGroundY - sy * 0.22;
-          composeTilted(item.curX, yOffset, item.curZ, item.curYaw, sx, sy, sz, st.tiltRad, st.tiltYawRad);
+          const yOffset = rGroundY - sy * 0.22;
+          composeTilted(rx, yOffset, rz, item.curYaw, sx, sy, sz, st.tiltRad, st.tiltYawRad);
           fill.setMatrixAt(activeLive, _mat4);
           outline.setMatrixAt(activeLive, _mat4);
 
@@ -3585,7 +3678,7 @@ export class StorybookWorld {
       }
     }
 
-    // 1B. Deciduous Woodland Broadleaf Trees (dynamic compaction + foreground/midground outlines + seed dispersal!)
+    // 1B. Deciduous Woodland Broadleaf Trees (dynamic compaction + foreground/midground outlines + seed dispersal + icon avoidance!)
     for (const batch of this.deciduousWoodlandBatches) {
       const { skelFill, skelOutline, leafFill, densityAttr, items } = batch;
       let activeSkel = 0;
@@ -3601,13 +3694,20 @@ export class StorybookWorld {
         const isDead = st.stage === 'dead_snag' || st.stage === 'fallen_log';
         if (isDead) deadSnags++;
 
+        const avoidScale = item.avoidScale;
+        if (avoidScale <= 0.025) continue;
+        const hasShift = Math.abs(item.avoidOffsetX) + Math.abs(item.avoidOffsetZ) > 0.008;
+        const rx = item.curX + item.avoidOffsetX;
+        const rz = item.curZ + item.avoidOffsetZ;
+        const rGroundY = hasShift ? groundHeightAt(rx, rz) : item.curGroundY;
+
         if (st.trunkScale > 0.03) {
-          const widthScale = Math.min(b.scaleX, b.scaleZ) * 0.98 * st.trunkScale;
-          const heightScale = b.scaleY * 1.14 * st.trunkScale;
+          const widthScale = Math.min(b.scaleX, b.scaleZ) * 0.98 * st.trunkScale * avoidScale;
+          const heightScale = b.scaleY * 1.14 * st.trunkScale * avoidScale;
           composeTilted(
-            item.curX,
-            item.curGroundY - 0.12,
-            item.curZ,
+            rx,
+            rGroundY - 0.12,
+            rz,
             item.curYaw,
             widthScale,
             heightScale,
@@ -3621,10 +3721,10 @@ export class StorybookWorld {
           activeSkel++;
 
           // Only render thin 0.0065 branch outlines on foreground/midground trees (sub-pixel on far ridge)
-          if (item.curZ > -30) {
+          if (rz > -30) {
             skelOutline.setMatrixAt(activeOutline, _mat4);
             activeOutline++;
-            if (!isDead && st.trunkScale > 0.38 && i % 2 === 0 && Math.abs(item.curX) < 34) {
+            if (!isDead && st.trunkScale > 0.38 && avoidScale >= 0.72 && i % 2 === 0 && Math.abs(rx) < 34) {
               pushSparrowBranchPerch(
                 `woodland-sparrow-${batch.variant}-${i}`,
                 this.barePerchLocals[batch.variant],
@@ -3642,11 +3742,11 @@ export class StorybookWorld {
             activeLeaf++;
 
             if (st.foliageDensity > 0.025) {
-              const nearCamera = item.curZ > -28 && Math.abs(item.curX) < 38;
+              const nearCamera = rz > -28 && Math.abs(rx) < 38;
               this.deciduousCanopyEmitters.push({
-                x: item.curX,
-                canopyY: item.curGroundY + heightScale * 1.05,
-                z: item.curZ,
+                x: rx,
+                canopyY: rGroundY + heightScale * 1.05,
+                z: rz,
                 canopyRadius: Math.max(0.65, widthScale * 0.85),
                 canopyHalfHeight: Math.max(0.4, heightScale * 0.42),
                 foliageDensity: st.foliageDensity,
@@ -3675,7 +3775,7 @@ export class StorybookWorld {
       }
     }
 
-    // 2. Tall Evergreen Cypress Spires & Needle-Stripped Dead Cypress Snags (compacted + seed dispersal!)
+    // 2. Tall Evergreen Cypress Spires & Needle-Stripped Dead Cypress Snags (compacted + seed dispersal + icon avoidance!)
     for (const batch of this.cypressBatches) {
       const { fill, outline, snagFill, snagOutline, items } = batch;
       let activeLive = 0;
@@ -3690,13 +3790,20 @@ export class StorybookWorld {
         const isDead = st.stage === 'dead_snag' || st.stage === 'fallen_log';
         if (isDead) deadSnags++;
 
+        const avoidScale = item.avoidScale;
+        if (avoidScale <= 0.025) continue;
+        const hasShift = Math.abs(item.avoidOffsetX) + Math.abs(item.avoidOffsetZ) > 0.008;
+        const rx = item.curX + item.avoidOffsetX;
+        const rz = item.curZ + item.avoidOffsetZ;
+        const rGroundY = hasShift ? groundHeightAt(rx, rz) : item.curGroundY;
+
         if (isDead && st.trunkScale > 0.04) {
-          const sr = c.radius * st.trunkScale;
-          const sh = c.height * st.trunkScale;
+          const sr = c.radius * st.trunkScale * avoidScale;
+          const sh = c.height * st.trunkScale * avoidScale;
           composeTilted(
-            item.curX,
-            item.curGroundY - 0.22,
-            item.curZ,
+            rx,
+            rGroundY - 0.22,
+            rz,
             item.curYaw,
             sr,
             sh,
@@ -3710,8 +3817,8 @@ export class StorybookWorld {
           snagFill.setColorAt(activeSnag, _color);
           activeSnag++;
         } else if (st.trunkScale > 0.04 && st.foliageScale > 0.04) {
-          const scaleMul = st.trunkScale * st.foliageScale;
-          _vec3.set(item.curX, item.curGroundY - 0.35 * st.trunkScale, item.curZ);
+          const scaleMul = st.trunkScale * st.foliageScale * avoidScale;
+          _vec3.set(rx, rGroundY - 0.35 * st.trunkScale * avoidScale, rz);
           _euler.set(c.leanX, item.curYaw, c.leanZ);
           _quat.setFromEuler(_euler);
           if (st.tiltRad > 0.002) {
@@ -3745,7 +3852,7 @@ export class StorybookWorld {
       }
     }
 
-    // 3A. Sunlit Middle-Hill Evergreen Solitary Trees (compacted + seed dispersal!)
+    // 3A. Sunlit Middle-Hill Evergreen Solitary Trees (compacted + seed dispersal + icon avoidance!)
     for (const batch of this.smallEvergreenBatches) {
       const { variant, trunkFill, trunkOutline, canopyFill, canopyOutline, items } = batch;
       const yStretch = variant === 2 ? 1.56 : variant === 3 ? 1.32 : 1.44;
@@ -3762,12 +3869,19 @@ export class StorybookWorld {
         const isDead = st.stage === 'dead_snag' || st.stage === 'fallen_log';
         if (isDead) deadSnags++;
 
+        const avoidScale = item.avoidScale;
+        if (avoidScale <= 0.025) continue;
+        const hasShift = Math.abs(item.avoidOffsetX) + Math.abs(item.avoidOffsetZ) > 0.008;
+        const rx = item.curX + item.avoidOffsetX;
+        const rz = item.curZ + item.avoidOffsetZ;
+        const rGroundY = hasShift ? groundHeightAt(rx, rz) : item.curGroundY;
+
         if (st.trunkScale > 0.04) {
-          const s = t.scale * st.trunkScale * 2.02;
+          const s = t.scale * st.trunkScale * 2.02 * avoidScale;
           composeTilted(
-            item.curX,
-            item.curGroundY - 0.08,
-            item.curZ,
+            rx,
+            rGroundY - 0.08,
+            rz,
             item.curYaw,
             s * 0.74,
             s,
@@ -3781,12 +3895,12 @@ export class StorybookWorld {
           trunkFill.setColorAt(activeTrunk, _color);
           activeTrunk++;
 
-          const leafScale = t.scale * st.trunkScale * st.foliageScale;
+          const leafScale = t.scale * st.trunkScale * st.foliageScale * avoidScale;
           if (!isDead && leafScale > 0.03) {
             composeTilted(
-              item.curX,
-              item.curGroundY + 0.88 * t.scale * st.trunkScale,
-              item.curZ,
+              rx,
+              rGroundY + 0.88 * t.scale * st.trunkScale * avoidScale,
+              rz,
               item.curYaw,
               leafScale * xzStretch,
               leafScale * yStretch,
@@ -3818,7 +3932,7 @@ export class StorybookWorld {
       }
     }
 
-    // 3B. Sunlit Middle-Hill Deciduous Solitary Trees (compacted + seed dispersal!)
+    // 3B. Sunlit Middle-Hill Deciduous Solitary Trees (compacted + seed dispersal + icon avoidance!)
     for (const batch of this.smallDeciduousBatches) {
       const { skelFill, skelOutline, leafFill, densityAttr, items } = batch;
       let activeSkel = 0;
@@ -3833,12 +3947,19 @@ export class StorybookWorld {
         const isDead = st.stage === 'dead_snag' || st.stage === 'fallen_log';
         if (isDead) deadSnags++;
 
+        const avoidScale = item.avoidScale;
+        if (avoidScale <= 0.025) continue;
+        const hasShift = Math.abs(item.avoidOffsetX) + Math.abs(item.avoidOffsetZ) > 0.008;
+        const rx = item.curX + item.avoidOffsetX;
+        const rz = item.curZ + item.avoidOffsetZ;
+        const rGroundY = hasShift ? groundHeightAt(rx, rz) : item.curGroundY;
+
         if (st.trunkScale > 0.04) {
-          const s = t.scale * st.trunkScale * 2.12;
+          const s = t.scale * st.trunkScale * 2.12 * avoidScale;
           composeTilted(
-            item.curX,
-            item.curGroundY - 0.08,
-            item.curZ,
+            rx,
+            rGroundY - 0.08,
+            rz,
             item.curYaw,
             s * 0.80,
             s,
@@ -3852,7 +3973,7 @@ export class StorybookWorld {
           skelFill.setColorAt(activeSkel, _color);
           activeSkel++;
 
-          if (!isDead && st.trunkScale > 0.35) {
+          if (!isDead && st.trunkScale > 0.35 && avoidScale >= 0.72) {
             pushSparrowBranchPerch(
               `smallDecid-sparrow-${batch.variant}-${i}`,
               this.barePerchLocals[batch.variant],
@@ -3867,11 +3988,11 @@ export class StorybookWorld {
             activeLeaf++;
 
             if (st.foliageDensity > 0.025) {
-              const nearCamera = item.curZ > -26 && Math.abs(item.curX) < 36;
+              const nearCamera = rz > -26 && Math.abs(rx) < 36;
               this.deciduousCanopyEmitters.push({
-                x: item.curX,
-                canopyY: item.curGroundY + s * 1.02,
-                z: item.curZ,
+                x: rx,
+                canopyY: rGroundY + s * 1.02,
+                z: rz,
                 canopyRadius: Math.max(0.55, s * 0.68),
                 canopyHalfHeight: Math.max(0.35, s * 0.42),
                 foliageDensity: st.foliageDensity,
@@ -3934,12 +4055,22 @@ export class StorybookWorld {
         const isDead = st.stage === 'dead_snag' || st.stage === 'fallen_log';
         if (isDead) deadSnags++;
 
+        const avoidScale = item.avoidScale;
+        if (avoidScale <= 0.025) {
+          item.prevFruitDensity = 0;
+          continue;
+        }
+        const hasShift = Math.abs(item.avoidOffsetX) + Math.abs(item.avoidOffsetZ) > 0.008;
+        const rx = item.curX + item.avoidOffsetX;
+        const rz = item.curZ + item.avoidOffsetZ;
+        const rGroundY = hasShift ? groundHeightAt(rx, rz) : item.curGroundY;
+
         if (st.trunkScale > 0.04) {
-          const s = t.scale * st.trunkScale * 2.52;
+          const s = t.scale * st.trunkScale * 2.52 * avoidScale;
           composeTilted(
-            item.curX,
-            item.curGroundY - 0.08,
-            item.curZ,
+            rx,
+            rGroundY - 0.08,
+            rz,
             item.curYaw,
             s * 0.94,
             s,
@@ -3953,7 +4084,7 @@ export class StorybookWorld {
           skelFill.setColorAt(activeSkel, _color);
           activeSkel++;
 
-          if (!isDead && st.trunkScale > 0.38) {
+          if (!isDead && st.trunkScale > 0.38 && avoidScale >= 0.72) {
             pushOwlBranchPerch(`apple-${variant}-${i}`, this.applePerchLocals[variant]);
             pushSparrowBranchPerch(
               `apple-sparrow-${variant}-${i}`,
@@ -3969,11 +4100,11 @@ export class StorybookWorld {
             activeLeaf++;
 
             if (st.foliageDensity > 0.025) {
-              const nearCamera = item.curZ > -22 && Math.abs(item.curX) < 32;
+              const nearCamera = rz > -22 && Math.abs(rx) < 32;
               this.deciduousCanopyEmitters.push({
-                x: item.curX,
-                canopyY: item.curGroundY + s * 0.98,
-                z: item.curZ,
+                x: rx,
+                canopyY: rGroundY + s * 0.98,
+                z: rz,
                 canopyRadius: Math.max(0.75, s * 0.78),
                 canopyHalfHeight: Math.max(0.4, s * 0.44),
                 foliageDensity: st.foliageDensity,
@@ -4055,8 +4186,8 @@ export class StorybookWorld {
                 if (rot.disappeared) continue;
 
                 const dist = s * (0.38 + slot.distFactor * 0.72);
-                let wx = item.curX + Math.cos(slot.angle + item.curYaw * 0.35) * dist;
-                let wz = item.curZ + Math.sin(slot.angle + item.curYaw * 0.35) * dist;
+                let wx = rx + Math.cos(slot.angle + item.curYaw * 0.35) * dist;
+                let wz = rz + Math.sin(slot.angle + item.curYaw * 0.35) * dist;
                 // Subtle downhill drift along meadow slope so fallen apples look naturally rolled
                 const nrm = groundNormalAt(wx, wz);
                 wx += nrm.x * dist * 0.32;
@@ -4149,12 +4280,19 @@ export class StorybookWorld {
         const isDead = st.stage === 'dead_snag' || st.stage === 'fallen_log';
         if (isDead) deadSnags++;
 
+        const avoidScale = item.avoidScale;
+        if (avoidScale <= 0.025) continue;
+        const hasShift = Math.abs(item.avoidOffsetX) + Math.abs(item.avoidOffsetZ) > 0.008;
+        const rx = item.curX + item.avoidOffsetX;
+        const rz = item.curZ + item.avoidOffsetZ;
+        const rGroundY = hasShift ? groundHeightAt(rx, rz) : item.curGroundY;
+
         if (st.trunkScale > 0.04) {
-          const s = t.scale * st.trunkScale * 2.68;
+          const s = t.scale * st.trunkScale * 2.68 * avoidScale;
           composeTilted(
-            item.curX,
-            item.curGroundY - 0.09,
-            item.curZ,
+            rx,
+            rGroundY - 0.09,
+            rz,
             item.curYaw,
             s * 0.96,
             s,
@@ -4173,7 +4311,7 @@ export class StorybookWorld {
           skelFill.setColorAt(activeSkel, _color);
           activeSkel++;
 
-          if (!isDead && st.trunkScale > 0.38) {
+          if (!isDead && st.trunkScale > 0.38 && avoidScale >= 0.72) {
             pushOwlBranchPerch(`willow-${batch.variant}-${i}`, this.willowPerchLocals[batch.variant]);
             pushSparrowBranchPerch(
               `willow-sparrow-${batch.variant}-${i}`,
@@ -4189,11 +4327,11 @@ export class StorybookWorld {
             activeCurtain++;
 
             if (st.foliageDensity > 0.025) {
-              const nearCamera = item.curZ > -22 && Math.abs(item.curX) < 32;
+              const nearCamera = rz > -22 && Math.abs(rx) < 32;
               this.deciduousCanopyEmitters.push({
-                x: item.curX,
-                canopyY: item.curGroundY + s * 0.88,
-                z: item.curZ,
+                x: rx,
+                canopyY: rGroundY + s * 0.88,
+                z: rz,
                 canopyRadius: Math.max(0.85, s * 0.84),
                 canopyHalfHeight: Math.max(0.55, s * 0.56),
                 foliageDensity: st.foliageDensity,
@@ -4248,12 +4386,19 @@ export class StorybookWorld {
         const isDead = st.stage === 'dead_snag' || st.stage === 'fallen_log';
         if (isDead) deadSnags++;
 
+        const avoidScale = item.avoidScale;
+        if (avoidScale <= 0.025) continue;
+        const hasShift = Math.abs(item.avoidOffsetX) + Math.abs(item.avoidOffsetZ) > 0.008;
+        const rx = item.curX + item.avoidOffsetX;
+        const rz = item.curZ + item.avoidOffsetZ;
+        const rGroundY = hasShift ? groundHeightAt(rx, rz) : item.curGroundY;
+
         if (st.trunkScale > 0.04) {
-          const s = t.scale * st.trunkScale * 2.64;
+          const s = t.scale * st.trunkScale * 2.64 * avoidScale;
           composeTilted(
-            item.curX,
-            item.curGroundY - 0.08,
-            item.curZ,
+            rx,
+            rGroundY - 0.08,
+            rz,
             item.curYaw,
             s * 0.96,
             s,
@@ -4268,7 +4413,7 @@ export class StorybookWorld {
           skelFill.setColorAt(activeSkel, _color);
           activeSkel++;
 
-          if (!isDead && st.trunkScale > 0.38) {
+          if (!isDead && st.trunkScale > 0.38 && avoidScale >= 0.72) {
             pushOwlBranchPerch(`sakura-${batch.variant}-${i}`, this.sakuraPerchLocals[batch.variant]);
             pushSparrowBranchPerch(
               `sakura-sparrow-${batch.variant}-${i}`,
@@ -4289,11 +4434,11 @@ export class StorybookWorld {
               leafFill.setColorAt(activeLeaf, _color);
               activeLeaf++;
 
-              const nearCamera = item.curZ > -22 && Math.abs(item.curX) < 32;
+              const nearCamera = rz > -22 && Math.abs(rx) < 32;
               this.deciduousCanopyEmitters.push({
-                x: item.curX,
-                canopyY: item.curGroundY + s * 0.96,
-                z: item.curZ,
+                x: rx,
+                canopyY: rGroundY + s * 0.96,
+                z: rz,
                 canopyRadius: Math.max(0.8, s * 0.84),
                 canopyHalfHeight: Math.max(0.42, s * 0.46),
                 foliageDensity: leafDensityAdjusted,
@@ -4317,11 +4462,11 @@ export class StorybookWorld {
 
               // Spring sakura petal drift (樱吹雪): emit soft pink petals during petal-fall phase!
               if (sakuraPheno.petalDropRate > 0.08) {
-                const nearCamera = item.curZ > -22 && Math.abs(item.curX) < 32;
+                const nearCamera = rz > -22 && Math.abs(rx) < 32;
                 this.deciduousCanopyEmitters.push({
-                  x: item.curX,
-                  canopyY: item.curGroundY + s * 0.98,
-                  z: item.curZ,
+                  x: rx,
+                  canopyY: rGroundY + s * 0.98,
+                  z: rz,
                   canopyRadius: Math.max(0.85, s * 0.88),
                   canopyHalfHeight: Math.max(0.45, s * 0.48),
                   foliageDensity: Math.max(0.6, sakuraPheno.blossomDensity),
@@ -4402,32 +4547,35 @@ export class StorybookWorld {
       }
     }
 
-    // 4. Hero Lone Tree in Foreground Clearing (grows across decades; intact leaf bouquets bud & shed cluster-by-cluster right on its 3D twigs!)
+    // 4. Hero Lone Tree in Foreground Clearing (grows across decades + yields gracefully to desktop icons!)
     if (this.loneTreeSpec) {
       const loneState = evaluatePlantState(this.loneTreeSpec, day);
       if (isLivingStage(loneState.stage)) livingTrees++;
-      this.loneTree.root.scale.setScalar(loneState.trunkScale);
+      const lx = HERO_LANDMARKS.loneTree.x + this.loneTreeAvoid.offsetX;
+      const lz = HERO_LANDMARKS.loneTree.z + this.loneTreeAvoid.offsetZ;
+      const ly = groundHeightAt(lx, lz);
+      const effectiveLoneScale = loneState.trunkScale * this.loneTreeAvoid.scale;
+      this.loneTree.root.position.set(lx, ly - 0.06, lz);
+      this.loneTree.root.scale.setScalar(Math.max(0.001, effectiveLoneScale));
+      this.loneTree.root.visible = this.loneTreeAvoid.scale > 0.03;
       this.syncAllTreePerches();
       this.loneTree.trunkMat.color.setHex(loneState.trunkColorHex);
       this.loneTree.canopyDensityHandle.uLeafDensity.value = loneState.foliageDensity;
 
       this.loneTreeFoliageDensity = loneState.foliageDensity;
       this.loneTreeFoliageColorHex = loneState.foliageColorHex;
-      if (loneState.foliageDensity <= 0.02) {
+      if (loneState.foliageDensity <= 0.02 || this.loneTreeAvoid.scale <= 0.03) {
         this.loneTree.canopyMesh.visible = false;
       } else {
         this.loneTree.canopyMesh.visible = true;
         this.loneTree.canopyMat.color.setHex(loneState.foliageColorHex);
         if (loneState.foliageDensity > 0.025) {
-          const lx = HERO_LANDMARKS.loneTree.x;
-          const lz = HERO_LANDMARKS.loneTree.z;
-          const ly = groundHeightAt(lx, lz);
           this.deciduousCanopyEmitters.push({
             x: lx,
-            canopyY: ly + 3.05 * loneState.trunkScale,
+            canopyY: ly + 3.05 * effectiveLoneScale,
             z: lz,
-            canopyRadius: Math.max(0.75, 1.65 * loneState.trunkScale),
-            canopyHalfHeight: Math.max(0.5, 1.15 * loneState.trunkScale),
+            canopyRadius: Math.max(0.75, 1.65 * effectiveLoneScale),
+            canopyHalfHeight: Math.max(0.5, 1.15 * effectiveLoneScale),
             foliageDensity: loneState.foliageDensity,
             foliageColorHex: loneState.foliageColorHex,
             category: 'loneTree',
@@ -5162,15 +5310,17 @@ export class StorybookWorld {
     const lunar = computeMoonPhaseAppearance(this.moonPhase);
     const isNight = this.timeOfDay === 'night';
 
-    const shadowFocus =
-      this.worldAreaScale > 1.05
-        ? {
-            x: this.controls.target.x,
-            y: Math.max(4, groundHeightAt(this.controls.target.x, this.controls.target.z) + 3),
-            z: this.controls.target.z,
-          }
-        : undefined;
-    const shadowRig = computeSunShadowRig(atmo.direction, shadowFocus);
+    const camDist = this.camera.position.distanceTo(this.controls.target);
+    const shadowFocus = {
+      x: this.controls.target.x,
+      y: Math.max(4, groundHeightAt(this.controls.target.x, this.controls.target.z) + 3),
+      z: this.controls.target.z,
+    };
+    const shadowHalfExtent = Math.max(
+      72,
+      Math.min(110, Math.round(camDist * 1.48)),
+    );
+    const shadowRig = computeSunShadowRig(atmo.direction, shadowFocus, shadowHalfExtent);
     this.lastShadowFocusX = shadowRig.target.x;
     this.lastShadowFocusZ = shadowRig.target.z;
     this.sunLight.target.position.set(
@@ -5189,8 +5339,14 @@ export class StorybookWorld {
     const precipDim = Math.max(0, rainDelta) * 0.16 + Math.max(0, snowDelta) * 0.10;
     const fogNearScale = (1 - rainDelta * 0.13 - snowDelta * 0.15) * this.areaBudget.fogNearScale;
     const fogFarScale = (1 - rainDelta * 0.18 - snowDelta * 0.20) * this.areaBudget.fogFarScale;
-    const effectiveFogNear = Math.max(18, atmo.fogNear * fogNearScale);
-    const effectiveFogFar = Math.max(effectiveFogNear + 32, atmo.fogFar * fogFarScale);
+    // Keep aerial top-down forest crisp while softly blending outer terrain edges into horizon mist
+    const minTopDownFogNear = Math.max(24, camDist * 1.18);
+    const effectiveFogNear = Math.max(minTopDownFogNear, atmo.fogNear * fogNearScale);
+    const maxEdgeFogFar = Math.min(
+      Math.max(effectiveFogNear + 48, atmo.fogFar * fogFarScale),
+      Math.max(effectiveFogNear + 54, this.areaBudget.terrainDepth * 0.88),
+    );
+    const effectiveFogFar = Math.max(effectiveFogNear + 36, maxEdgeFogFar);
 
     this.sunLight.color.setHex(atmo.sunColorHex);
     this.sunLight.intensity = atmo.sunIntensity * (1 - precipDim);
@@ -5429,6 +5585,42 @@ export class StorybookWorld {
     const camGroundY = groundHeightAt(camX, camZ);
     const safeY = Math.max(groundY + offsetY, camGroundY + 1.05);
     out.set(camX, safeY, camZ);
+  }
+
+  public setTopDownCameraAngle(
+    pitchDeg: number,
+    yawDeg: number,
+    zoom: number,
+    immediate = false,
+  ): void {
+    const clamped = clampTopDownCameraParams(pitchDeg, yawDeg, zoom);
+    this.topDownPitchDeg = clamped.pitchDeg;
+    this.topDownYawDeg = clamped.yawDeg;
+    this.topDownZoom = clamped.zoom;
+    this.animalFollowTarget = null;
+    this.cameraPreset = 'overlook';
+
+    const pose = computeTopDownCameraPose(
+      this.topDownPitchDeg,
+      this.topDownYawDeg,
+      this.topDownZoom,
+      this.terrainPreset,
+      this.worldAreaScale,
+    );
+    _targetPos.set(...pose.position);
+    _targetLook.set(...pose.target);
+
+    if (immediate) {
+      this.camera.position.copy(_targetPos);
+      this.controls.target.copy(_targetLook);
+      this.cameraTransitionActive = false;
+      this.controls.update();
+      this.applyAtmosphere();
+      this.recomputeWorldFootprintsAndTreeAvoidance(true);
+    } else {
+      this.cameraTransitionActive = true;
+    }
+    this.emitHud();
   }
 
   public setCameraPreset(presetId: CameraPresetId): void {
@@ -5890,41 +6082,382 @@ export class StorybookWorld {
     const layout = computeDesktopAvoidanceLayout(obstacles, enabled);
     this.desktopObstacles = layout.obstacles;
     this.desktopAvoidanceEnabled = layout.enabled;
-    this.targetCamViewOffsetX = layout.cameraOffsetX;
-    this.targetCamViewOffsetY = layout.cameraOffsetY;
-    this.refreshVisibleBirdPerches();
+    // Top-down wallpaper fills the entire desktop naturally (no camera.setViewOffset skew);
+    // trees and woodland animals actively clear space beneath desktop icons in world space.
+    this.camera.clearViewOffset();
+    this.recomputeWorldFootprintsAndTreeAvoidance(true);
     if (this.desktopAvoidanceEnabled && this.desktopObstacles.length > 0) {
-      this.animalAvoidanceTimer = Math.max(this.animalAvoidanceTimer, 0.85);
-    } else if (
-      Math.abs(this.currentCamViewOffsetX) < 1e-4 &&
-      Math.abs(this.currentCamViewOffsetY) < 1e-4
-    ) {
-      this.applyCameraViewOffset();
+      this.animalAvoidanceTimer = 0.65;
     }
+    this.emitHud();
     return layout;
   }
 
-  private applyCameraViewOffset(): void {
-    const width = Math.max(this.container.clientWidth, 320);
-    const height = Math.max(this.container.clientHeight, 320);
+  private getCameraFootprintSignature(): string {
+    const p = this.camera.position;
+    const t = this.controls.target;
+    return (
+      `${Math.round(p.x * 4)}:${Math.round(p.y * 4)}:${Math.round(p.z * 4)}|` +
+      `${Math.round(t.x * 4)}:${Math.round(t.z * 4)}|` +
+      `${Math.round(this.camera.aspect * 100)}`
+    );
+  }
+
+  private projectScreenUvToGround(
+    screenU: number,
+    screenV: number,
+  ): { x: number; z: number } | null {
+    const ndcX = screenU * 2 - 1;
+    const ndcY = 1 - screenV * 2;
+    this.avoidRayNdc.set(ndcX, ndcY);
+    this.raycaster.setFromCamera(this.avoidRayNdc, this.camera);
+    const { origin, direction } = this.raycaster.ray;
+    if (!Number.isFinite(direction.y) || direction.y >= -0.03) {
+      return null;
+    }
+
+    const refY = this.controls.target.y;
+    let t = (refY - origin.y) / direction.y;
+    if (!Number.isFinite(t) || t <= 0.5 || t > 260) {
+      return null;
+    }
+
+    // Two lightweight terrain-height refinement passes so hill slopes project accurately
+    let hitX = origin.x + direction.x * t;
+    let hitZ = origin.z + direction.z * t;
+    for (let iter = 0; iter < 2; iter++) {
+      const gy = groundHeightAt(hitX, hitZ);
+      const nextT = (gy - origin.y) / direction.y;
+      if (!Number.isFinite(nextT) || nextT <= 0.5 || nextT > 260) break;
+      t = nextT;
+      hitX = origin.x + direction.x * t;
+      hitZ = origin.z + direction.z * t;
+    }
+
     if (
-      !this.desktopAvoidanceEnabled &&
-      Math.abs(this.currentCamViewOffsetX) < 1e-4 &&
-      Math.abs(this.currentCamViewOffsetY) < 1e-4
+      hitX < WORLD_BOUNDS.minX - 18 ||
+      hitX > WORLD_BOUNDS.maxX + 18 ||
+      hitZ < WORLD_BOUNDS.minZ - 18 ||
+      hitZ > WORLD_BOUNDS.maxZ + 18
     ) {
-      this.currentCamViewOffsetX = 0;
-      this.currentCamViewOffsetY = 0;
-      if (this.hasActiveViewOffset) {
-        this.camera.clearViewOffset();
-        this.hasActiveViewOffset = false;
-      }
+      return null;
+    }
+
+    return { x: hitX, z: hitZ };
+  }
+
+  private recomputeWorldFootprintsAndTreeAvoidance(force = false): void {
+    this.camera.updateMatrixWorld();
+    const sig = this.getCameraFootprintSignature();
+    if (!force && sig === this.lastFootprintCamSignature) {
+      return;
+    }
+    this.lastFootprintCamSignature = sig;
+
+    if (!this.desktopAvoidanceEnabled || this.desktopObstacles.length === 0) {
+      this.worldObstacleFootprints = [];
+      this.resetAllTreeAvoidanceTargets();
+      this.refreshVisibleBirdPerches();
+      this.rebuildAnimalObstacles();
       return;
     }
 
-    const offsetPxX = this.currentCamViewOffsetX * width;
-    const offsetPxY = this.currentCamViewOffsetY * height;
-    this.camera.setViewOffset(width, height, offsetPxX, offsetPxY, width, height);
-    this.hasActiveViewOffset = true;
+    this.worldObstacleFootprints = projectDesktopObstaclesToWorldFootprints(
+      this.desktopObstacles,
+      (u, v) => this.projectScreenUvToGround(u, v),
+      { includeDock: false, maxHalfExtent: 15.5, minHalfExtent: 1.05 },
+    );
+
+    const footprints = this.worldObstacleFootprints;
+    const avoidOpts = {
+      isBlockedGround: (x: number, z: number) =>
+        isNearPond(x, z, 1.55) ||
+        x < WORLD_BOUNDS.minX + 6 ||
+        x > WORLD_BOUNDS.maxX - 6 ||
+        z < WORLD_BOUNDS.minZ + 6 ||
+        z > WORLD_BOUNDS.maxZ - 6,
+    };
+
+    let affectedCount = 0;
+    let hiddenCount = 0;
+
+    const applyToBatch = <T extends DispersalCache>(
+      items: T[],
+      getRadius: (item: T) => number,
+    ) => {
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        const res = computeTreeAvoidanceTransform(
+          item.curX,
+          item.curZ,
+          getRadius(item),
+          footprints,
+          avoidOpts,
+        );
+        item.targetAvoidOffsetX = res.offsetX;
+        item.targetAvoidOffsetZ = res.offsetZ;
+        item.targetAvoidScale = res.scaleFactor;
+        if (res.affected) affectedCount++;
+        if (res.hidden) hiddenCount++;
+      }
+    };
+
+    for (const batch of this.evergreenBushBatches) {
+      applyToBatch(batch.items, (it) => Math.max(0.65, it.placement.scaleX * 0.42));
+    }
+    for (const batch of this.deciduousWoodlandBatches) {
+      applyToBatch(batch.items, (it) => Math.max(0.85, it.placement.scaleX * 0.52));
+    }
+    for (const batch of this.cypressBatches) {
+      applyToBatch(batch.items, (it) => Math.max(0.75, it.placement.radius * 0.92));
+    }
+    for (const batch of this.smallEvergreenBatches) {
+      applyToBatch(batch.items, (it) => Math.max(0.85, it.placement.scale * 0.92));
+    }
+    for (const batch of this.smallDeciduousBatches) {
+      applyToBatch(batch.items, (it) => Math.max(0.95, it.placement.scale * 1.02));
+    }
+    for (const batch of this.appleTreeBatches) {
+      applyToBatch(batch.items, (it) => Math.max(1.15, it.placement.scale * 1.15));
+    }
+    for (const batch of this.willowTreeBatches) {
+      applyToBatch(batch.items, (it) => Math.max(1.2, it.placement.scale * 1.2));
+    }
+    for (const batch of this.sakuraTreeBatches) {
+      applyToBatch(batch.items, (it) => Math.max(1.15, it.placement.scale * 1.15));
+    }
+
+    const loneRes = computeTreeAvoidanceTransform(
+      HERO_LANDMARKS.loneTree.x,
+      HERO_LANDMARKS.loneTree.z,
+      1.45,
+      footprints,
+      avoidOpts,
+    );
+    this.loneTreeAvoid.targetOffsetX = loneRes.offsetX;
+    this.loneTreeAvoid.targetOffsetZ = loneRes.offsetZ;
+    this.loneTreeAvoid.targetScale = loneRes.scaleFactor;
+    if (loneRes.affected) affectedCount++;
+    if (loneRes.hidden) hiddenCount++;
+
+    this.avoidedTreeCount = affectedCount;
+    this.hiddenTreeCount = hiddenCount;
+    this.treeAvoidanceAnimating = true;
+    this.refreshVisibleBirdPerches();
+    this.rebuildAnimalObstacles();
+  }
+
+  private resetAllTreeAvoidanceTargets(): void {
+    const resetItems = (items: DispersalCache[]) => {
+      for (let i = 0; i < items.length; i++) {
+        items[i].targetAvoidOffsetX = 0;
+        items[i].targetAvoidOffsetZ = 0;
+        items[i].targetAvoidScale = 1;
+      }
+    };
+    for (const batch of this.evergreenBushBatches) resetItems(batch.items);
+    for (const batch of this.deciduousWoodlandBatches) resetItems(batch.items);
+    for (const batch of this.cypressBatches) resetItems(batch.items);
+    for (const batch of this.smallEvergreenBatches) resetItems(batch.items);
+    for (const batch of this.smallDeciduousBatches) resetItems(batch.items);
+    for (const batch of this.appleTreeBatches) resetItems(batch.items);
+    for (const batch of this.willowTreeBatches) resetItems(batch.items);
+    for (const batch of this.sakuraTreeBatches) resetItems(batch.items);
+    this.loneTreeAvoid.targetOffsetX = 0;
+    this.loneTreeAvoid.targetOffsetZ = 0;
+    this.loneTreeAvoid.targetScale = 1;
+    this.avoidedTreeCount = 0;
+    this.hiddenTreeCount = 0;
+    this.treeAvoidanceAnimating = true;
+  }
+
+  private stepTreeAvoidanceAnimation(dt: number): void {
+    if (!this.treeAvoidanceAnimating) return;
+
+    const lambda = 6.5;
+    let maxDiff = 0;
+
+    const dampItems = (items: DispersalCache[]) => {
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        const nextOx = THREE.MathUtils.damp(it.avoidOffsetX, it.targetAvoidOffsetX, lambda, dt);
+        const nextOz = THREE.MathUtils.damp(it.avoidOffsetZ, it.targetAvoidOffsetZ, lambda, dt);
+        const nextSc = THREE.MathUtils.damp(it.avoidScale, it.targetAvoidScale, lambda, dt);
+        const diff =
+          Math.abs(nextOx - it.targetAvoidOffsetX) +
+          Math.abs(nextOz - it.targetAvoidOffsetZ) +
+          Math.abs(nextSc - it.targetAvoidScale);
+        if (diff > maxDiff) maxDiff = diff;
+        if (diff < 0.0025) {
+          it.avoidOffsetX = it.targetAvoidOffsetX;
+          it.avoidOffsetZ = it.targetAvoidOffsetZ;
+          it.avoidScale = it.targetAvoidScale;
+        } else {
+          it.avoidOffsetX = nextOx;
+          it.avoidOffsetZ = nextOz;
+          it.avoidScale = nextSc;
+        }
+      }
+    };
+
+    for (const batch of this.evergreenBushBatches) dampItems(batch.items);
+    for (const batch of this.deciduousWoodlandBatches) dampItems(batch.items);
+    for (const batch of this.cypressBatches) dampItems(batch.items);
+    for (const batch of this.smallEvergreenBatches) dampItems(batch.items);
+    for (const batch of this.smallDeciduousBatches) dampItems(batch.items);
+    for (const batch of this.appleTreeBatches) dampItems(batch.items);
+    for (const batch of this.willowTreeBatches) dampItems(batch.items);
+    for (const batch of this.sakuraTreeBatches) dampItems(batch.items);
+
+    const la = this.loneTreeAvoid;
+    const nextLox = THREE.MathUtils.damp(la.offsetX, la.targetOffsetX, lambda, dt);
+    const nextLoz = THREE.MathUtils.damp(la.offsetZ, la.targetOffsetZ, lambda, dt);
+    const nextLsc = THREE.MathUtils.damp(la.scale, la.targetScale, lambda, dt);
+    const loneDiff =
+      Math.abs(nextLox - la.targetOffsetX) +
+      Math.abs(nextLoz - la.targetOffsetZ) +
+      Math.abs(nextLsc - la.targetScale);
+    if (loneDiff > maxDiff) maxDiff = loneDiff;
+    if (loneDiff < 0.0025) {
+      la.offsetX = la.targetOffsetX;
+      la.offsetZ = la.targetOffsetZ;
+      la.scale = la.targetScale;
+    } else {
+      la.offsetX = nextLox;
+      la.offsetZ = nextLoz;
+      la.scale = nextLsc;
+    }
+
+    const settled = maxDiff < 0.0025;
+    this.treeAvoidanceSyncAccum += dt;
+    if (settled || this.treeAvoidanceSyncAccum >= 0.032) {
+      this.treeAvoidanceSyncAccum = 0;
+      this.updateEcologyVisuals(true);
+      this.refreshVisibleBirdPerches();
+      this.rebuildAnimalObstacles();
+    }
+    if (settled) {
+      this.treeAvoidanceAnimating = false;
+    }
+  }
+
+  private rebuildAnimalObstacles(): void {
+    this.animalObstacles.length = 0;
+    const maxObstacles = this.areaBudget.maxObstacles;
+
+    const pushObs = (x: number, z: number, radius: number) => {
+      if (this.animalObstacles.length >= maxObstacles) return;
+      if (
+        x < ANIMAL_ROAM_BOUNDS.minX - 6 ||
+        x > ANIMAL_ROAM_BOUNDS.maxX + 6 ||
+        z < ANIMAL_ROAM_BOUNDS.minZ - 6 ||
+        z > ANIMAL_ROAM_BOUNDS.maxZ + 6
+      ) {
+        return;
+      }
+      this.animalObstacles.push({ x, z, radius });
+    };
+
+    // 1. Ground shelter back-walls
+    for (let i = 0; i < this.shelterBackObstacles.length; i++) {
+      const so = this.shelterBackObstacles[i];
+      pushObs(so.x, so.z, so.radius);
+    }
+
+    // 2. Desktop icon ground-projection avoidance circles so roaming animals naturally curve around icons
+    if (this.desktopAvoidanceEnabled && this.worldObstacleFootprints.length > 0) {
+      const iconCircles = footprintsToAnimalObstacles(this.worldObstacleFootprints, 5.4);
+      for (let i = 0; i < iconCircles.length; i++) {
+        pushObs(iconCircles[i].x, iconCircles[i].z, iconCircles[i].radius);
+      }
+    }
+
+    // 3. Hero lone tree (at its live shifted position when visible)
+    if (this.loneTreeAvoid.scale > 0.35) {
+      pushObs(
+        HERO_LANDMARKS.loneTree.x + this.loneTreeAvoid.offsetX,
+        HERO_LANDMARKS.loneTree.z + this.loneTreeAvoid.offsetZ,
+        1.55 * this.loneTreeAvoid.scale,
+      );
+    }
+
+    // 4. Active trees & bushes at their live avoided coordinates
+    for (const batch of this.appleTreeBatches) {
+      for (let i = 0; i < batch.items.length; i++) {
+        const it = batch.items[i];
+        if (!it.placement.isRecruitment && it.avoidScale > 0.35) {
+          pushObs(it.curX + it.avoidOffsetX, it.curZ + it.avoidOffsetZ, 1.15 * it.avoidScale);
+        }
+      }
+    }
+    for (const batch of this.willowTreeBatches) {
+      for (let i = 0; i < batch.items.length; i++) {
+        const it = batch.items[i];
+        if (!it.placement.isRecruitment && it.avoidScale > 0.35) {
+          pushObs(it.curX + it.avoidOffsetX, it.curZ + it.avoidOffsetZ, 1.18 * it.avoidScale);
+        }
+      }
+    }
+    for (const batch of this.sakuraTreeBatches) {
+      for (let i = 0; i < batch.items.length; i++) {
+        const it = batch.items[i];
+        if (!it.placement.isRecruitment && it.avoidScale > 0.35) {
+          pushObs(it.curX + it.avoidOffsetX, it.curZ + it.avoidOffsetZ, 1.15 * it.avoidScale);
+        }
+      }
+    }
+    for (const batch of this.smallEvergreenBatches) {
+      for (let i = 0; i < batch.items.length; i++) {
+        const it = batch.items[i];
+        if (!it.placement.isRecruitment && it.avoidScale > 0.35) {
+          pushObs(it.curX + it.avoidOffsetX, it.curZ + it.avoidOffsetZ, 0.95 * it.avoidScale);
+        }
+      }
+    }
+    for (const batch of this.smallDeciduousBatches) {
+      for (let i = 0; i < batch.items.length; i++) {
+        const it = batch.items[i];
+        if (!it.placement.isRecruitment && it.avoidScale > 0.35) {
+          pushObs(it.curX + it.avoidOffsetX, it.curZ + it.avoidOffsetZ, 0.95 * it.avoidScale);
+        }
+      }
+    }
+    for (const batch of this.cypressBatches) {
+      for (let i = 0; i < batch.items.length; i++) {
+        const it = batch.items[i];
+        if (!it.placement.isRecruitment && it.avoidScale > 0.35) {
+          pushObs(
+            it.curX + it.avoidOffsetX,
+            it.curZ + it.avoidOffsetZ,
+            Math.max(0.85, Math.min(1.45, it.placement.radius * 0.85)) * it.avoidScale,
+          );
+        }
+      }
+    }
+    for (const batch of this.evergreenBushBatches) {
+      for (let i = 0; i < batch.items.length; i++) {
+        const it = batch.items[i];
+        if (!it.placement.isRecruitment && it.avoidScale > 0.35) {
+          pushObs(
+            it.curX + it.avoidOffsetX,
+            it.curZ + it.avoidOffsetZ,
+            Math.min(1.35, Math.max(0.68, it.placement.scaleX * 0.36)) * it.avoidScale,
+          );
+        }
+      }
+    }
+    for (const batch of this.deciduousWoodlandBatches) {
+      for (let i = 0; i < batch.items.length; i++) {
+        const it = batch.items[i];
+        if (!it.placement.isRecruitment && it.avoidScale > 0.35) {
+          pushObs(
+            it.curX + it.avoidOffsetX,
+            it.curZ + it.avoidOffsetZ,
+            Math.min(1.35, Math.max(0.68, it.placement.scaleX * 0.36)) * it.avoidScale,
+          );
+        }
+      }
+    }
   }
 
   private projectWorldToNdc(x: number, y: number, z: number): ProjectedNdcPoint {
@@ -5949,13 +6482,23 @@ export class StorybookWorld {
       return;
     }
 
-    const filterPerches = <T extends { x: number; y: number; z: number }>(
+    const footprints = this.worldObstacleFootprints;
+    const loneHidden = this.loneTreeAvoid.scale < 0.72;
+
+    const filterPerches = <T extends { id?: string; x: number; y: number; z: number }>(
       source: ReadonlyArray<T>,
     ): T[] => {
       if (source.length <= 2) return [];
       const clear: T[] = [];
       for (let i = 0; i < source.length; i++) {
         const p = source[i];
+        if (loneHidden && p.id?.startsWith('loneTree')) continue;
+        if (
+          footprints.length > 0 &&
+          !evaluateWorldPointIconClearance(p.x, p.z, footprints, 0.45).clear
+        ) {
+          continue;
+        }
         const proj = this.projectWorldToNdc(p.x, p.y, p.z);
         if (!proj.inFront) continue;
         const vis = evaluateScreenVisibilityAtNdc(
@@ -5964,7 +6507,7 @@ export class StorybookWorld {
           this.desktopObstacles,
           true,
         );
-        if (vis.visible && !vis.occluded && vis.visibilityScore >= 0.45) {
+        if (vis.visible && !vis.occluded && vis.visibilityScore >= 0.42) {
           clear.push(p);
         }
       }
@@ -5981,35 +6524,66 @@ export class StorybookWorld {
     validator: (x: number, z: number) => boolean,
     seedOffset: number,
   ): { x: number; z: number } | null {
-    const candidates: Array<{ x: number; z: number }> = [];
-    // Curated scenic foreground & mid-valley clearing grid + ring around current position
-    const baseSpots: Array<[number, number]> = [
-      [-11.5, 11.2],
-      [-6.8, 12.6],
-      [-2.2, 11.5],
-      [2.6, 12.2],
-      [7.4, 10.6],
-      [11.8, 8.8],
-      [-9.5, 4.2],
-      [-3.5, 4.5],
-      [4.2, 3.8],
-      [9.6, 2.4],
-      [-7.2, -3.6],
-      [0.4, -4.8],
-      [6.8, -3.2],
-      [-14.2, 7.6],
-      [14.0, 5.2],
-      [0.8, 14.2],
+    const curatedSpots: Array<{ x: number; z: number }> = [
+      { x: -11.5, z: 11.2 },
+      { x: -6.8, z: 12.6 },
+      { x: -2.2, z: 11.5 },
+      { x: 2.6, z: 12.2 },
+      { x: 7.4, z: 10.6 },
+      { x: 11.8, z: 8.8 },
+      { x: -9.5, z: 4.2 },
+      { x: -3.5, z: 4.5 },
+      { x: 4.2, z: 3.8 },
+      { x: 9.6, z: 2.4 },
+      { x: -7.2, z: -3.6 },
+      { x: 0.4, z: -4.8 },
+      { x: 6.8, z: -3.2 },
+      { x: -14.2, z: 7.6 },
+      { x: 14.0, z: 5.2 },
+      { x: 0.8, z: 14.2 },
     ];
     const phase = (this.elapsed * 0.37 + seedOffset * 1.13) % (Math.PI * 2);
+
+    // 1. Prefer world-space footprint escape target (exact geometric ground clearance around desktop icons)
+    if (this.worldObstacleFootprints.length > 0) {
+      const escape = computeAnimalIconEscapeTarget(
+        originX,
+        originZ,
+        this.worldObstacleFootprints,
+        (cx, cz) => {
+          if (!validator(cx, cz)) return false;
+          const proj = this.projectWorldToNdc(cx, groundHeightAt(cx, cz) + 0.45, cz);
+          if (!proj.inFront) return false;
+          const vis = evaluateScreenVisibilityAtNdc(
+            proj.ndcX,
+            proj.ndcY,
+            this.desktopObstacles,
+            true,
+          );
+          return !vis.occluded;
+        },
+        {
+          extraMargin: 0.7,
+          extraCandidates: curatedSpots,
+          phaseOffset: phase,
+        },
+      );
+      if (escape) return escape;
+    }
+
+    // 2. Screen-space visibility fallback
+    const candidates: Array<{ x: number; z: number }> = [];
+    for (let i = 0; i < curatedSpots.length; i++) {
+      const pt = curatedSpots[i];
+      if (validator(pt.x, pt.z)) {
+        candidates.push(pt);
+      }
+    }
     for (let i = 0; i < 6; i++) {
       const ang = phase + (i / 6) * Math.PI * 2;
       const dist = 4.5 + (i % 3) * 2.8;
-      baseSpots.push([originX + Math.cos(ang) * dist, originZ + Math.sin(ang) * dist]);
-    }
-
-    for (let i = 0; i < baseSpots.length; i++) {
-      const [cx, cz] = baseSpots[i];
+      const cx = originX + Math.cos(ang) * dist;
+      const cz = originZ + Math.sin(ang) * dist;
       if (validator(cx, cz)) {
         candidates.push({ x: cx, z: cz });
       }
@@ -6022,7 +6596,7 @@ export class StorybookWorld {
       this.desktopObstacles,
       true,
     );
-    if (!picked || picked.evaluation.occluded || picked.evaluation.visibilityScore < 0.55) {
+    if (!picked || picked.evaluation.occluded || picked.evaluation.visibilityScore < 0.5) {
       return null;
     }
     return picked.target;
@@ -6038,8 +6612,15 @@ export class StorybookWorld {
     }
 
     this.refreshVisibleBirdPerches();
+    const footprints = this.worldObstacleFootprints;
 
-    const isPointOccluded = (x: number, y: number, z: number): boolean => {
+    const isPointBlockedByIcon = (x: number, y: number, z: number): boolean => {
+      if (
+        footprints.length > 0 &&
+        evaluateWorldPointIconClearance(x, z, footprints, 0.55).insideFootprint
+      ) {
+        return true;
+      }
       const proj = this.projectWorldToNdc(x, y, z);
       if (!proj.inFront) return false;
       const vis = evaluateScreenVisibilityAtNdc(
@@ -6053,12 +6634,12 @@ export class StorybookWorld {
 
     // 1. Little Fox
     if (this.foxState.activity !== 'sleep') {
-      const posOccluded = isPointOccluded(
+      const posOccluded = isPointBlockedByIcon(
         this.foxState.x,
         groundHeightAt(this.foxState.x, this.foxState.z) + 0.45,
         this.foxState.z,
       );
-      const targetOccluded = isPointOccluded(
+      const targetOccluded = isPointBlockedByIcon(
         this.foxState.targetX,
         groundHeightAt(this.foxState.targetX, this.foxState.targetZ) + 0.45,
         this.foxState.targetZ,
@@ -6067,7 +6648,7 @@ export class StorybookWorld {
         this.foxState.activity === 'survey' ||
         this.foxState.activity === 'sit' ||
         this.foxState.activity === 'sniff';
-      if ((foxStationary && posOccluded) || (!foxStationary && targetOccluded)) {
+      if (posOccluded || targetOccluded) {
         const spot = this.pickClearGroundSpotForAnimal(
           this.foxState.x,
           this.foxState.z,
@@ -6091,12 +6672,12 @@ export class StorybookWorld {
 
     // 2. Little Spotted Deer
     if (this.deerState.activity !== 'sleep') {
-      const posOccluded = isPointOccluded(
+      const posOccluded = isPointBlockedByIcon(
         this.deerState.x,
         groundHeightAt(this.deerState.x, this.deerState.z) + 0.75,
         this.deerState.z,
       );
-      const targetOccluded = isPointOccluded(
+      const targetOccluded = isPointBlockedByIcon(
         this.deerState.targetX,
         groundHeightAt(this.deerState.targetX, this.deerState.targetZ) + 0.75,
         this.deerState.targetZ,
@@ -6105,7 +6686,7 @@ export class StorybookWorld {
         this.deerState.activity === 'idle' ||
         this.deerState.activity === 'graze' ||
         this.deerState.activity === 'alert';
-      if ((deerStationary && posOccluded) || (!deerStationary && targetOccluded)) {
+      if (posOccluded || targetOccluded) {
         const spot = this.pickClearGroundSpotForAnimal(
           this.deerState.x,
           this.deerState.z,
@@ -6129,15 +6710,15 @@ export class StorybookWorld {
     for (let i = 0; i < this.rabbitStates.length; i++) {
       const r = this.rabbitStates[i];
       if (r.activity === 'sleep') continue;
-      const posOccluded = isPointOccluded(r.x, groundHeightAt(r.x, r.z) + 0.3, r.z);
-      const targetOccluded = isPointOccluded(
+      const posOccluded = isPointBlockedByIcon(r.x, groundHeightAt(r.x, r.z) + 0.3, r.z);
+      const targetOccluded = isPointBlockedByIcon(
         r.targetX,
         groundHeightAt(r.targetX, r.targetZ) + 0.3,
         r.targetZ,
       );
       const stationary =
         r.activity === 'idle' || r.activity === 'forage' || r.activity === 'periscope';
-      if ((stationary && posOccluded) || (!stationary && targetOccluded)) {
+      if (posOccluded || targetOccluded) {
         const spot = this.pickClearGroundSpotForAnimal(
           r.x,
           r.z,
@@ -6161,7 +6742,7 @@ export class StorybookWorld {
     for (let i = 0; i < this.sparrowStates.length; i++) {
       const s = this.sparrowStates[i];
       if (s.activity === 'sleep' || s.activity === 'fly' || s.activity === 'flutter') continue;
-      if (isPointOccluded(s.x, s.y + 0.2, s.z)) {
+      if (isPointBlockedByIcon(s.x, s.y + 0.2, s.z)) {
         const spot = this.pickClearGroundSpotForAnimal(
           s.x,
           s.z,
@@ -6186,7 +6767,7 @@ export class StorybookWorld {
       for (let i = 0; i < this.owlStates.length; i++) {
         const o = this.owlStates[i];
         if (o.activity === 'sleep' || o.activity === 'glide' || o.activity === 'swoop') continue;
-        if (isPointOccluded(o.x, o.y + 0.25, o.z)) {
+        if (isPointBlockedByIcon(o.x, o.y + 0.25, o.z)) {
           const picked = pickBestVisibleWorldTarget(
             this.visibleOwlPerches,
             (p) => this.projectWorldToNdc(p.x, p.y, p.z),
@@ -6210,14 +6791,14 @@ export class StorybookWorld {
     for (let i = 0; i < this.hedgehogStates.length; i++) {
       const h = this.hedgehogStates[i];
       if (h.activity === 'sleep') continue;
-      const posOccluded = isPointOccluded(h.x, groundHeightAt(h.x, h.z) + 0.25, h.z);
-      const targetOccluded = isPointOccluded(
+      const posOccluded = isPointBlockedByIcon(h.x, groundHeightAt(h.x, h.z) + 0.25, h.z);
+      const targetOccluded = isPointBlockedByIcon(
         h.targetX,
         groundHeightAt(h.targetX, h.targetZ) + 0.25,
         h.targetZ,
       );
       const stationary = h.activity === 'forage' || h.activity === 'sniff';
-      if ((stationary && posOccluded) || (!stationary && targetOccluded)) {
+      if (posOccluded || targetOccluded) {
         const spot = this.pickClearGroundSpotForAnimal(
           h.x,
           h.z,
@@ -6243,12 +6824,11 @@ export class StorybookWorld {
     const width = Math.max(this.container.clientWidth, 320);
     const height = Math.max(this.container.clientHeight, 320);
     this.camera.aspect = width / height;
-    if (this.hasActiveViewOffset || this.desktopAvoidanceEnabled) {
-      this.applyCameraViewOffset();
-    } else {
-      this.camera.updateProjectionMatrix();
-    }
+    this.camera.updateProjectionMatrix();
     this.renderer.setSize(width, height);
+    if (this.desktopAvoidanceEnabled && this.desktopObstacles.length > 0) {
+      this.recomputeWorldFootprintsAndTreeAvoidance(true);
+    }
   }
 
   private updatePhysicsAndScene(dt: number, envDt = dt): void {
@@ -6789,6 +7369,7 @@ export class StorybookWorld {
         this.camera.position.copy(_targetPos);
         this.controls.target.copy(_targetLook);
         this.cameraTransitionActive = false;
+        this.applyAtmosphere();
       }
     }
     // Smooth horizontal keyboard exploration (WASD / Arrow keys) across the full terrain
@@ -6821,38 +7402,18 @@ export class StorybookWorld {
 
     this.controls.update();
 
-    // Smoothly interpolate camera.setViewOffset for desktop obstacle avoidance
-    const nextOffsetX = THREE.MathUtils.damp(
-      this.currentCamViewOffsetX,
-      this.targetCamViewOffsetX,
-      4.8,
-      safeDt,
-    );
-    const nextOffsetY = THREE.MathUtils.damp(
-      this.currentCamViewOffsetY,
-      this.targetCamViewOffsetY,
-      4.8,
-      safeDt,
-    );
-    const offsetDelta =
-      Math.abs(nextOffsetX - this.currentCamViewOffsetX) +
-      Math.abs(nextOffsetY - this.currentCamViewOffsetY);
-    this.currentCamViewOffsetX = nextOffsetX;
-    this.currentCamViewOffsetY = nextOffsetY;
-    if (
-      offsetDelta > 1e-5 ||
-      (!this.desktopAvoidanceEnabled &&
-        this.hasActiveViewOffset &&
-        Math.abs(nextOffsetX) < 1e-4 &&
-        Math.abs(nextOffsetY) < 1e-4)
-    ) {
-      this.applyCameraViewOffset();
+    // Reproject desktop obstacle footprints whenever the top-down camera angle or zoom shifts
+    if (this.desktopAvoidanceEnabled && this.desktopObstacles.length > 0) {
+      this.recomputeWorldFootprintsAndTreeAvoidance(false);
     }
 
-    // Periodically nudge active animals out from behind desktop icons/widgets into clear view
+    // Smoothly animate woodland trees & lone tree yielding around / regrowing from desktop icons
+    this.stepTreeAvoidanceAnimation(safeDt);
+
+    // Periodically nudge active animals out from beneath desktop icons/widgets into clear view
     if (this.desktopAvoidanceEnabled && this.desktopObstacles.length > 0) {
       this.animalAvoidanceTimer += safeDt;
-      if (this.animalAvoidanceTimer >= 1.2) {
+      if (this.animalAvoidanceTimer >= 0.65) {
         this.animalAvoidanceTimer = 0;
         this.guideAnimalsAwayFromDesktopObstacles(effectivePondExtent);
       }
@@ -6955,6 +7516,9 @@ export class StorybookWorld {
       cameraTargetX: this.controls.target.x,
       cameraTargetZ: this.controls.target.z,
       soundscapeLabel: this.audio.getProfileLabel(),
+      avoidedTreeCount: this.avoidedTreeCount,
+      hiddenTreeCount: this.hiddenTreeCount,
+      worldFootprintCount: this.worldObstacleFootprints.length,
     });
   }
 
