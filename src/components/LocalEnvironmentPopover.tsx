@@ -10,8 +10,21 @@ import {
   Wind,
   Calendar,
   Loader2,
+  Terminal,
+  Copy,
+  Check,
+  Mountain,
+  ChevronDown,
+  ChevronUp,
+  Settings2,
 } from 'lucide-react';
-import type { ForestEnvironmentConfig } from '../scene/realEnvLogic';
+import {
+  STANDARD_DESKLIVE_ENV_KEYS,
+  formatShellEnvExports,
+  type ForestEnvironmentConfig,
+} from '../scene/realEnvLogic';
+import { TERRAIN_PRESETS } from '../scene/terrainMath';
+import type { DesktopEnvSyncStatus } from '../desktop/macosBridge';
 import {
   QUICK_CITY_PRESETS,
   searchRealCities,
@@ -25,6 +38,17 @@ interface LocalEnvironmentPopoverProps {
   loading: boolean;
   error: string | null;
   config: ForestEnvironmentConfig | null;
+  isMacOSHost: boolean;
+  autoTerrainPreset: boolean;
+  onToggleAutoTerrainPreset: (next: boolean) => void;
+  envSyncStatus: DesktopEnvSyncStatus | null;
+  onUpdateEnvSync: (opts: {
+    writeEnvFiles?: boolean;
+    syncLaunchctl?: boolean;
+    applyTerrainPreset?: boolean;
+  }) => void;
+  onOpenPermissionSettings?: (kind: 'accessibility' | 'location') => void;
+  activeEnvVars: Record<string, string>;
   onClose: () => void;
   onSyncCurrentLocation: () => void;
   onSelectLocation: (loc: GeoLocationChoice) => void;
@@ -45,6 +69,13 @@ export function LocalEnvironmentPopover({
   loading,
   error,
   config,
+  isMacOSHost,
+  autoTerrainPreset,
+  onToggleAutoTerrainPreset,
+  envSyncStatus,
+  onUpdateEnvSync,
+  onOpenPermissionSettings,
+  activeEnvVars,
   onClose,
   onSyncCurrentLocation,
   onSelectLocation,
@@ -55,8 +86,36 @@ export function LocalEnvironmentPopover({
   const [searching, setSearching] = useState(false);
   const [searchResults, setSearchResults] = useState<GeoLocationChoice[]>([]);
   const [searchError, setSearchError] = useState<string | null>(null);
+  const [copiedEnv, setCopiedEnv] = useState(false);
+  const [envListExpanded, setEnvListExpanded] = useState(false);
 
   if (!isOpen) return null;
+
+  const envEntries = STANDARD_DESKLIVE_ENV_KEYS.filter((k) =>
+    Object.prototype.hasOwnProperty.call(activeEnvVars, k),
+  ).map((k) => [k, activeEnvVars[k]] as const);
+
+  const handleCopyExports = async () => {
+    const script = formatShellEnvExports(activeEnvVars);
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(script);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = script;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      setCopiedEnv(true);
+      window.setTimeout(() => setCopiedEnv(false), 1800);
+    } catch {
+      setCopiedEnv(false);
+    }
+  };
 
   const surface = isNight
     ? 'border-[#C8DAE6]/22 bg-[#152230]/96 text-[#F2F0E2] shadow-[0_14px_36px_rgba(6,12,20,0.55)]'
@@ -95,7 +154,7 @@ export function LocalEnvironmentPopover({
     <div
       role="dialog"
       aria-label="当地实境环境配置"
-      className={`pointer-events-auto mb-2 max-h-[60vh] w-full max-w-[380px] overflow-y-auto rounded-xl border p-3.5 transition-colors ${surface}`}
+      className={`pointer-events-auto mb-2 max-h-[68vh] w-full max-w-[420px] overflow-y-auto rounded-xl border p-3.5 transition-colors ${surface}`}
     >
       {/* Header */}
       <div className="flex items-center justify-between gap-2">
@@ -139,7 +198,8 @@ export function LocalEnvironmentPopover({
               </div>
               <p className={`text-[11px] ${muted}`}>
                 {SOURCE_LABELS[config.source]}
-                {config.isSouthernHemisphere ? ' · 南半球季节自动映射' : ''}
+                {typeof config.elevationM === 'number' ? ` · 海拔 ${config.elevationM}m` : ''}
+                {config.isSouthernHemisphere ? ' · 南半球季节映射' : ''}
               </p>
             </div>
             <button
@@ -309,6 +369,153 @@ export function LocalEnvironmentPopover({
             );
           })}
         </div>
+      </div>
+
+      {/* Environment Variable Configuration & Live DESKLIVE_* Readout */}
+      <div className={`mt-3 rounded-lg border p-2.5 ${subCard}`}>
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            <Terminal className={`h-3.5 w-3.5 ${isNight ? 'text-[#89C29A]' : 'text-[#365E3B]'}`} aria-hidden="true" />
+            <h3 className="text-xs font-semibold tracking-wide">环境变量配置</h3>
+          </div>
+          <div className="flex items-center gap-1">
+            {envEntries.length > 0 && (
+              <button
+                type="button"
+                onClick={() => void handleCopyExports()}
+                className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors ${subtleBtn}`}
+              >
+                {copiedEnv ? (
+                  <>
+                    <Check className="h-3 w-3 text-emerald-500" aria-hidden="true" />
+                    <span>已复制</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3 w-3" aria-hidden="true" />
+                    <span>复制 export</span>
+                  </>
+                )}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setEnvListExpanded((v) => !v)}
+              aria-expanded={envListExpanded}
+              className={`inline-flex items-center gap-0.5 rounded-md border px-1.5 py-0.5 text-[11px] font-medium transition-colors ${subtleBtn}`}
+            >
+              <span>{envListExpanded ? '收起' : `变量 (${envEntries.length})`}</span>
+              {envListExpanded ? (
+                <ChevronUp className="h-3 w-3" aria-hidden="true" />
+              ) : (
+                <ChevronDown className="h-3 w-3" aria-hidden="true" />
+              )}
+            </button>
+          </div>
+        </div>
+
+        {/* Auto-switch terrain preset by geography */}
+        <div className="mt-2 flex items-center justify-between gap-2 text-xs">
+          <label className="flex cursor-pointer items-center gap-1.5 select-none">
+            <input
+              type="checkbox"
+              checked={autoTerrainPreset}
+              onChange={(e) => onToggleAutoTerrainPreset(e.target.checked)}
+              className="h-3.5 w-3.5 accent-[#365E3B]"
+            />
+            <Mountain className={`h-3.5 w-3.5 ${muted}`} aria-hidden="true" />
+            <span>按地理自动切换地形</span>
+          </label>
+          {config && (
+            <span className={`text-[11px] ${muted}`}>
+              推荐：{TERRAIN_PRESETS[config.recommendedTerrainPreset].label}
+            </span>
+          )}
+        </div>
+
+        {/* macOS Host Native Sync Controls */}
+        {isMacOSHost && (
+          <div
+            className={`mt-2 space-y-1.5 border-t pt-2 text-xs ${
+              isNight ? 'border-[#C8DAE6]/12' : 'border-[#1E2B22]/10'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="flex cursor-pointer items-center gap-1.5 select-none">
+                <input
+                  type="checkbox"
+                  checked={envSyncStatus?.writeEnvFiles ?? true}
+                  onChange={(e) =>
+                    onUpdateEnvSync({ writeEnvFiles: e.target.checked })
+                  }
+                  className="h-3.5 w-3.5 accent-[#365E3B]"
+                />
+                <span>写入 env.sh / env.json</span>
+              </label>
+
+              <label className="flex cursor-pointer items-center gap-1.5 select-none">
+                <input
+                  type="checkbox"
+                  checked={envSyncStatus?.syncLaunchctl ?? false}
+                  onChange={(e) =>
+                    onUpdateEnvSync({ syncLaunchctl: e.target.checked })
+                  }
+                  className="h-3.5 w-3.5 accent-[#365E3B]"
+                />
+                <span>同步 launchctl</span>
+              </label>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 text-[11px]">
+              <span className={`truncate font-mono ${muted}`} title={envSyncStatus?.envFilePath}>
+                {envSyncStatus?.envFilePath || '~/.config/desklive/env.sh'}
+              </span>
+              {onOpenPermissionSettings && (
+                <button
+                  type="button"
+                  onClick={() => onOpenPermissionSettings('location')}
+                  className={`inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] transition-colors ${subtleBtn}`}
+                >
+                  <Settings2 className="h-2.5 w-2.5" aria-hidden="true" />
+                  <span>定位权限</span>
+                </button>
+              )}
+            </div>
+
+            {envSyncStatus?.lastSyncedAt && (
+              <p className={`text-[10px] ${muted}`}>
+                上次同步：{envSyncStatus.lastSyncedAt}
+              </p>
+            )}
+            {envSyncStatus?.error && (
+              <p className="text-[11px] text-amber-500">{envSyncStatus.error}</p>
+            )}
+          </div>
+        )}
+
+        {/* Live DESKLIVE_* Environment Variable Table */}
+        {envListExpanded && (
+          <div
+            className={`mt-2 max-h-44 overflow-y-auto rounded-md border p-2 font-mono text-[11px] leading-relaxed ${
+              isNight
+                ? 'border-[#C8DAE6]/14 bg-[#0B141E] text-[#CBE2EE]'
+                : 'border-[#1E2B22]/12 bg-[#FFFEF8] text-[#223326]'
+            }`}
+          >
+            {envEntries.length > 0 ? (
+              <div className="space-y-0.5">
+                {envEntries.map(([key, value]) => (
+                  <div key={key} className="flex items-baseline justify-between gap-2">
+                    <span className={isNight ? 'text-[#89C29A]' : 'text-[#2D5A34]'}>{key}</span>
+                    <span className="truncate text-right opacity-90">{value || '""'}</span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className={muted}>尚未定位，点击上方按钮同步后即可生成 DESKLIVE_* 变量。</p>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

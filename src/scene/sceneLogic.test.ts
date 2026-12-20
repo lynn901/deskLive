@@ -158,13 +158,31 @@ import {
   type FallenLeafWorldContext,
 } from './fallenLeafLogic';
 import {
+  STANDARD_DESKLIVE_ENV_KEYS,
+  buildDesktopEnvVariables,
   buildLocalEnvironmentConfig,
   computeEcologicalWorldDay,
   computeRealCelestialPosition,
   computeRealLunarPhase,
+  escapePosixShellSingleQuoted,
+  formatShellEnvExports,
   getLocalWallClockParts,
   mapWmoWeatherToForest,
+  recommendTerrainPresetForLocation,
 } from './realEnvLogic';
+import {
+  DESKTOP_SIMULATION_PRESETS,
+  computeDesktopAvoidanceLayout,
+  computeSafeCompositionZone,
+  computeUiSafeMargins,
+  evaluateScreenVisibilityAtNdc,
+  getDesktopSimulationPreset,
+  ndcToScreenUv,
+  pickBestVisibleWorldTarget,
+  sanitizeDesktopObstacles,
+  type DesktopObstacleRect,
+} from './desktopAvoidanceLogic';
+import { parseHostToWebMessage } from '../desktop/macosBridge';
 import {
   computeSoundscapeMix,
   type SoundscapeSceneState,
@@ -4002,6 +4020,250 @@ test('world area scaling (1x–4x) expands terrain & outer forest vistas across 
   assert.equal(WORLD_BOUNDS.maxX, 95);
   assert.equal(ANIMAL_ROAM_BOUNDS.maxX, 54);
 });
+
+test('desktop obstacle sanitization, safe composition zone solver, and Three.js setViewOffset framing work without NaN or out-of-bounds', () => {
+  // 1. Sanitization drops invalid/degenerate obstacles and clamps out-of-range edges to [0..1]
+  const dirty: DesktopObstacleRect[] = [
+    { id: 'nan-rect', kind: 'file', x: Number.NaN, y: 0.1, width: 0.1, height: 0.1 },
+    { id: 'zero-rect', kind: 'folder', x: 0.2, y: 0.2, width: 0, height: 0.1 },
+    { id: 'neg-rect', kind: 'widget', x: 0.2, y: 0.2, width: 0.1, height: -0.05 },
+    { id: 'overflow', kind: 'widget', x: -0.1, y: 0.85, width: 0.35, height: 0.3 },
+  ];
+  const clean = sanitizeDesktopObstacles(dirty);
+  assert.equal(clean.length, 1);
+  assert.equal(clean[0].id, 'overflow');
+  assert.equal(clean[0].x, 0);
+  assert.ok(Math.abs(clean[0].width - 0.25) < 1e-6);
+  assert.ok(Math.abs(clean[0].y - 0.85) < 1e-6);
+  assert.ok(Math.abs(clean[0].height - 0.15) < 1e-6);
+
+  // 2. Empty desktop stays perfectly centered with zero camera offset
+  const emptyLayout = computeDesktopAvoidanceLayout([], true);
+  assert.equal(emptyLayout.cameraOffsetX, 0);
+  assert.equal(emptyLayout.cameraOffsetY, 0);
+  assert.equal(emptyLayout.safeZone.centerX, 0.5);
+  assert.equal(emptyLayout.safeZone.centerY, 0.5);
+
+  // 3. Heavy right-side icons/widgets shift safe composition zone LEFT and produce positive Three.js viewOffsetX
+  const rightHeavy: DesktopObstacleRect[] = [
+    { id: 'r1', kind: 'widget', x: 0.62, y: 0.05, width: 0.36, height: 0.85 },
+  ];
+  const rightLayout = computeDesktopAvoidanceLayout(rightHeavy, true);
+  assert.ok(
+    rightLayout.safeZone.centerX < 0.42,
+    `right-side widget should push safeZone left, got centerX=${rightLayout.safeZone.centerX}`,
+  );
+  assert.ok(
+    rightLayout.cameraOffsetX > 0.05,
+    `positive Three.js setViewOffset X shifts rendered subject left, got ${rightLayout.cameraOffsetX}`,
+  );
+
+  // Verify with real Three.js PerspectiveCamera that setViewOffset actually shifts world origin LEFT on screen
+  const cam = new THREE.PerspectiveCamera(45, 16 / 9, 0.1, 200);
+  cam.position.set(0, 0, 10);
+  cam.lookAt(0, 0, 0);
+  cam.updateMatrixWorld();
+  const baseProj = new THREE.Vector3(0, 0, 0).project(cam);
+  cam.setViewOffset(
+    1440,
+    900,
+    rightLayout.cameraOffsetX * 1440,
+    rightLayout.cameraOffsetY * 900,
+    1440,
+    900,
+  );
+  const shiftedProj = new THREE.Vector3(0, 0, 0).project(cam);
+  const baseUv = ndcToScreenUv(baseProj.x, baseProj.y);
+  const shiftedUv = ndcToScreenUv(shiftedProj.x, shiftedProj.y);
+  assert.ok(
+    shiftedUv.u < baseUv.u - 0.05,
+    `rendered subject should shift left into clear zone (${shiftedUv.u} < ${baseUv.u})`,
+  );
+
+  // 4. Heavy left-side widgets shift safe zone RIGHT and produce negative Three.js viewOffsetX
+  const leftHeavy: DesktopObstacleRect[] = [
+    { id: 'l1', kind: 'widget', x: 0.02, y: 0.05, width: 0.38, height: 0.85 },
+  ];
+  const leftLayout = computeDesktopAvoidanceLayout(leftHeavy, true);
+  assert.ok(leftLayout.safeZone.centerX > 0.58);
+  assert.ok(leftLayout.cameraOffsetX < -0.05);
+
+  // 5. Disabling avoidance zeroes out camera offsets while keeping finite safeZone
+  const disabledLayout = computeDesktopAvoidanceLayout(rightHeavy, false);
+  assert.equal(disabledLayout.cameraOffsetX, 0);
+  assert.equal(disabledLayout.cameraOffsetY, 0);
+
+  // 6. Extreme degenerate 100%-covered desktop falls back cleanly with finite bounded values
+  const fullCover: DesktopObstacleRect[] = [
+    { id: 'all', kind: 'window', x: 0, y: 0, width: 1, height: 1 },
+  ];
+  const fallbackZone = computeSafeCompositionZone(fullCover);
+  assert.ok(Number.isFinite(fallbackZone.centerX) && fallbackZone.centerX >= 0 && fallbackZone.centerX <= 1);
+  assert.ok(Number.isFinite(fallbackZone.centerY) && fallbackZone.centerY >= 0 && fallbackZone.centerY <= 1);
+  assert.ok(fallbackZone.width > 0 && fallbackZone.height > 0);
+  assert.equal(fallbackZone.coverageRatio, 1);
+
+  // 7. Browser simulation presets are well-formed and produce valid layouts
+  assert.ok(DESKTOP_SIMULATION_PRESETS.length >= 4);
+  const classicPreset = getDesktopSimulationPreset('right-icons-left-widget');
+  assert.ok(classicPreset.obstacles.length >= 6);
+  const classicLayout = computeDesktopAvoidanceLayout(classicPreset.obstacles, true);
+  assert.ok(classicLayout.safeZone.area > 0.25 && classicLayout.safeZone.area < 0.95);
+});
+
+test('animal screen visibility evaluation and UI safe margins steer clear of desktop icons, widgets, MenuBar, and Dock', () => {
+  const obstacles: DesktopObstacleRect[] = [
+    { id: 'menubar', kind: 'menubar', x: 0, y: 0, width: 1, height: 0.035 },
+    { id: 'dock', kind: 'dock', x: 0.25, y: 0.91, width: 0.5, height: 0.09 },
+    { id: 'widget-tl', kind: 'widget', x: 0.02, y: 0.06, width: 0.22, height: 0.24 },
+    { id: 'icon-r', kind: 'file', x: 0.85, y: 0.25, width: 0.12, height: 0.18 },
+  ];
+
+  // Center of icon-r is at screen UV (0.91, 0.34) => NDC (0.82, 0.32)
+  const occludedEval = evaluateScreenVisibilityAtNdc(0.82, 0.32, obstacles, true);
+  assert.equal(occludedEval.occluded, true);
+  assert.equal(occludedEval.visible, false);
+  assert.equal(occludedEval.visibilityScore, 0);
+  assert.equal(occludedEval.blockingObstacleId, 'icon-r');
+
+  // Clear center meadow at NDC (0.0, 0.0) => screen UV (0.5, 0.5)
+  const clearEval = evaluateScreenVisibilityAtNdc(0.0, 0.0, obstacles, true);
+  assert.equal(clearEval.occluded, false);
+  assert.equal(clearEval.visible, true);
+  assert.ok(clearEval.visibilityScore > 0.75);
+
+  // pickBestVisibleWorldTarget chooses the unoccluded meadow target over occluded and behind-camera targets
+  const candidates = [
+    { name: 'behind-camera', ndcX: 0, ndcY: 0, inFront: false },
+    { name: 'behind-icon', ndcX: 0.82, ndcY: 0.32, inFront: true },
+    { name: 'clear-meadow', ndcX: 0.05, ndcY: -0.1, inFront: true },
+  ];
+  const best = pickBestVisibleWorldTarget(
+    candidates,
+    (c) => ({ ndcX: c.ndcX, ndcY: c.ndcY, inFront: c.inFront }),
+    obstacles,
+    true,
+  );
+  assert.ok(best !== null);
+  assert.equal(best.target.name, 'clear-meadow');
+  assert.equal(best.evaluation.occluded, false);
+
+  // UI safe margins clear MenuBar, top-left widget, and bottom Dock
+  const defaultMargins = computeUiSafeMargins(obstacles, 1440, 900, false);
+  const safeMargins = computeUiSafeMargins(obstacles, 1440, 900, true);
+  assert.ok(
+    safeMargins.dockBottomPx > defaultMargins.dockBottomPx + 40,
+    `dockBottomPx should clear bottom Dock (${safeMargins.dockBottomPx} vs ${defaultMargins.dockBottomPx})`,
+  );
+  assert.ok(
+    safeMargins.headerTopPx > defaultMargins.headerTopPx ||
+      safeMargins.headerLeftPx > defaultMargins.headerLeftPx + 100,
+    'header should shift clear of MenuBar and top-left widget',
+  );
+
+  // Left-side Dock shifts dockLeftPx and headerLeftPx cleanly
+  const leftDockObs: DesktopObstacleRect[] = [
+    { id: 'dock-l', kind: 'dock', x: 0, y: 0.15, width: 0.07, height: 0.7 },
+  ];
+  const leftDockMargins = computeUiSafeMargins(leftDockObs, 1440, 900, true);
+  assert.ok(leftDockMargins.dockLeftPx >= 100);
+  assert.ok(leftDockMargins.headerLeftPx >= 100);
+});
+
+test('DESKLIVE_* environment variables, terrain recommendation, POSIX shell escaping, and bridge message parser conform to Contract v1', () => {
+  // 1. Terrain recommendation by elevation
+  assert.equal(
+    recommendTerrainPresetForLocation({ elevationM: 1850, latitude: 25.04, longitude: 102.71 }),
+    'highland',
+  );
+  assert.equal(
+    recommendTerrainPresetForLocation({ elevationM: 12, latitude: 31.23, longitude: 121.47 }),
+    'plains',
+  );
+  assert.equal(
+    recommendTerrainPresetForLocation({ elevationM: 320, latitude: 39.9, longitude: 116.4 }),
+    'valley',
+  );
+
+  // 2. All 17 standard DESKLIVE_* variables are generated accurately (including Southern Hemisphere season flip)
+  const snapshot = {
+    locationName: "O'Connor Valley",
+    regionLabel: 'Australia; $(rm -rf /)',
+    latitude: -33.8688,
+    longitude: 151.2093,
+    elevationM: 42.4,
+    utcOffsetSeconds: 36000,
+    timezone: 'Australia/Sydney',
+    observedAt: new Date('2025-07-15T04:00:00Z'), // Mid-July in Sydney = Southern Hemisphere winter, local 14:00
+    source: 'gps' as const,
+    weather: {
+      weatherCode: 63,
+      temperatureC: 14.3,
+      cloudCoverPct: 86,
+      precipitationMm: 3.45,
+      rainMm: 3.45,
+      snowfallCm: 0,
+      windSpeedKmh: 19.6,
+      windDirectionFromDeg: 225,
+      isDay: true,
+    },
+  };
+
+  const envVars = buildDesktopEnvVariables(snapshot);
+  assert.equal(STANDARD_DESKLIVE_ENV_KEYS.length, 17);
+  for (const key of STANDARD_DESKLIVE_ENV_KEYS) {
+    assert.ok(
+      Object.prototype.hasOwnProperty.call(envVars, key),
+      `missing standard contract key ${key}`,
+    );
+    assert.equal(typeof envVars[key], 'string');
+  }
+  assert.equal(envVars.DESKLIVE_LOCATION, "O'Connor Valley");
+  assert.equal(envVars.DESKLIVE_ELEVATION_M, '42');
+  assert.equal(envVars.DESKLIVE_TIMEZONE, 'Australia/Sydney');
+  assert.equal(envVars.DESKLIVE_WEATHER, 'rain');
+  assert.equal(envVars.DESKLIVE_WEATHER_CODE, '63');
+  assert.equal(envVars.DESKLIVE_TEMP_C, '14.3');
+  assert.equal(envVars.DESKLIVE_IS_DAY, '1');
+  assert.equal(envVars.DESKLIVE_SEASON, 'winter');
+  assert.equal(envVars.DESKLIVE_TERRAIN_PRESET, 'plains');
+
+  const fullCfg = buildLocalEnvironmentConfig(snapshot, 0);
+  assert.equal(fullCfg.elevationM, 42);
+  assert.equal(fullCfg.recommendedTerrainPreset, 'plains');
+  assert.equal(fullCfg.seasonKey, 'winter');
+  assert.equal(fullCfg.envVars.DESKLIVE_WEATHER, 'rain');
+
+  // 3. POSIX shell export escaping neutralizes quotes, command substitution, newlines, and invalid keys
+  assert.equal(escapePosixShellSingleQuoted("O'Connor\n`id`$(whoami)"), "'O'\\''Connor `id`$(whoami)'");
+  const script = formatShellEnvExports({
+    ...envVars,
+    'BAD;KEY': 'pwned',
+    DESKLIVE_CUSTOM_NOTE: "line1\nline2; $(touch /tmp/x) 'quoted'",
+  });
+  assert.ok(script.includes("export DESKLIVE_LOCATION='O'\\''Connor Valley'"));
+  assert.ok(script.includes("export DESKLIVE_REGION='Australia; $(rm -rf /)'"));
+  assert.ok(!script.includes('BAD;KEY'), 'invalid shell variable key must be rejected');
+  // Every export line must stay on a single line (no unescaped newline injection)
+  const exportLines = script.split('\n').filter((line) => !line.startsWith('#'));
+  assert.equal(exportLines.length, 18);
+  for (const line of exportLines) {
+    assert.match(line, /^export [A-Z_][A-Z0-9_]*='.*'$/);
+  }
+
+  // 4. Bridge message parser accepts Contract v1 envelopes (object or JSON string) and drops invalid input
+  const parsedMode = parseHostToWebMessage(
+    JSON.stringify({
+      type: 'desktop-mode',
+      payload: { mode: 'wallpaper', avoidanceEnabled: true, debugOverlay: false },
+    }),
+  );
+  assert.ok(parsedMode !== null && parsedMode.type === 'desktop-mode');
+  assert.equal(parsedMode.payload.mode, 'wallpaper');
+  assert.equal(parseHostToWebMessage({ type: 'unknown-msg', payload: {} }), null);
+  assert.equal(parseHostToWebMessage('not-json'), null);
+});
+
 
 
 

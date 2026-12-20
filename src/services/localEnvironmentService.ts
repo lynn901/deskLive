@@ -18,6 +18,7 @@ export const QUICK_CITY_PRESETS: ReadonlyArray<GeoLocationChoice> = [
 ];
 
 interface OpenMeteoCurrentResponse {
+  elevation?: number;
   utc_offset_seconds?: number;
   timezone?: string;
   current?: {
@@ -230,6 +231,10 @@ export async function fetchRealEnvironmentForLocation(
     regionLabel: location.regionLabel,
     latitude: lat,
     longitude: lon,
+    elevationM:
+      typeof data.elevation === 'number' && Number.isFinite(data.elevation)
+        ? data.elevation
+        : undefined,
     utcOffsetSeconds,
     timezone: data.timezone,
     observedAt: new Date(),

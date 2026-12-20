@@ -139,6 +139,7 @@ import { StorybookFox } from './foxActor';
 import {
   computeFoxPose,
   createInitialFoxState,
+  isValidFoxPosition,
   stepFoxBehavior,
   triggerFoxInterest,
   type FoxActivity,
@@ -150,6 +151,8 @@ import {
   computeRabbitPose,
   createInitialDeerState,
   createInitialRabbitStates,
+  isValidDeerPosition,
+  isValidRabbitPosition,
   stepDeerBehavior,
   stepRabbitBehavior,
   triggerDeerInterest,
@@ -163,6 +166,7 @@ import { StorybookSparrow } from './sparrowActor';
 import {
   computeSparrowPose,
   createInitialSparrowStates,
+  isValidSparrowGroundSpot,
   stepSparrowBehavior,
   triggerSparrowInterest,
   type SparrowActivity,
@@ -175,6 +179,7 @@ import {
   computeOwlPose,
   createInitialHedgehogStates,
   createInitialOwlStates,
+  isValidHedgehogPosition,
   stepHedgehogBehavior,
   stepOwlBehavior,
   triggerHedgehogInterest,
@@ -185,6 +190,14 @@ import {
   type OwlPerch,
   type OwlState,
 } from './nocturnalLogic';
+import {
+  computeDesktopAvoidanceLayout,
+  evaluateScreenVisibilityAtNdc,
+  pickBestVisibleWorldTarget,
+  type DesktopAvoidanceLayout,
+  type DesktopObstacleRect,
+  type ProjectedNdcPoint,
+} from './desktopAvoidanceLogic';
 import {
   buildShelterBackObstacles,
   computeValleyAnimalShelters,
@@ -727,6 +740,19 @@ export class StorybookWorld {
   private isDraggingWind = false;
   private lastWindDragPoint: THREE.Vector3 | null = null;
   private lastWindDragTime = 0;
+
+  // Desktop obstacle avoidance state (camera.setViewOffset + animal screen-occlusion steering)
+  private desktopObstacles: DesktopObstacleRect[] = [];
+  private desktopAvoidanceEnabled = false;
+  private targetCamViewOffsetX = 0;
+  private targetCamViewOffsetY = 0;
+  private currentCamViewOffsetX = 0;
+  private currentCamViewOffsetY = 0;
+  private hasActiveViewOffset = false;
+  private animalAvoidanceTimer = 0;
+  private visibleSparrowPerches: SparrowPerch[] = [];
+  private visibleOwlPerches: OwlPerch[] = [];
+  private readonly projScratch = new THREE.Vector3();
 
   // Loop & lifecycle
   private frameId = 0;
@@ -5857,12 +5883,371 @@ export class StorybookWorld {
     }
   }
 
+  public setDesktopAvoidance(
+    obstacles: ReadonlyArray<DesktopObstacleRect>,
+    enabled: boolean,
+  ): DesktopAvoidanceLayout {
+    const layout = computeDesktopAvoidanceLayout(obstacles, enabled);
+    this.desktopObstacles = layout.obstacles;
+    this.desktopAvoidanceEnabled = layout.enabled;
+    this.targetCamViewOffsetX = layout.cameraOffsetX;
+    this.targetCamViewOffsetY = layout.cameraOffsetY;
+    this.refreshVisibleBirdPerches();
+    if (this.desktopAvoidanceEnabled && this.desktopObstacles.length > 0) {
+      this.animalAvoidanceTimer = Math.max(this.animalAvoidanceTimer, 0.85);
+    } else if (
+      Math.abs(this.currentCamViewOffsetX) < 1e-4 &&
+      Math.abs(this.currentCamViewOffsetY) < 1e-4
+    ) {
+      this.applyCameraViewOffset();
+    }
+    return layout;
+  }
+
+  private applyCameraViewOffset(): void {
+    const width = Math.max(this.container.clientWidth, 320);
+    const height = Math.max(this.container.clientHeight, 320);
+    if (
+      !this.desktopAvoidanceEnabled &&
+      Math.abs(this.currentCamViewOffsetX) < 1e-4 &&
+      Math.abs(this.currentCamViewOffsetY) < 1e-4
+    ) {
+      this.currentCamViewOffsetX = 0;
+      this.currentCamViewOffsetY = 0;
+      if (this.hasActiveViewOffset) {
+        this.camera.clearViewOffset();
+        this.hasActiveViewOffset = false;
+      }
+      return;
+    }
+
+    const offsetPxX = this.currentCamViewOffsetX * width;
+    const offsetPxY = this.currentCamViewOffsetY * height;
+    this.camera.setViewOffset(width, height, offsetPxX, offsetPxY, width, height);
+    this.hasActiveViewOffset = true;
+  }
+
+  private projectWorldToNdc(x: number, y: number, z: number): ProjectedNdcPoint {
+    this.projScratch.set(x, y, z).project(this.camera);
+    const inFront =
+      Number.isFinite(this.projScratch.x) &&
+      Number.isFinite(this.projScratch.y) &&
+      Number.isFinite(this.projScratch.z) &&
+      this.projScratch.z >= -1 &&
+      this.projScratch.z <= 1;
+    return {
+      ndcX: this.projScratch.x,
+      ndcY: this.projScratch.y,
+      inFront,
+    };
+  }
+
+  private refreshVisibleBirdPerches(): void {
+    if (!this.desktopAvoidanceEnabled || this.desktopObstacles.length === 0) {
+      this.visibleSparrowPerches = [];
+      this.visibleOwlPerches = [];
+      return;
+    }
+
+    const filterPerches = <T extends { x: number; y: number; z: number }>(
+      source: ReadonlyArray<T>,
+    ): T[] => {
+      if (source.length <= 2) return [];
+      const clear: T[] = [];
+      for (let i = 0; i < source.length; i++) {
+        const p = source[i];
+        const proj = this.projectWorldToNdc(p.x, p.y, p.z);
+        if (!proj.inFront) continue;
+        const vis = evaluateScreenVisibilityAtNdc(
+          proj.ndcX,
+          proj.ndcY,
+          this.desktopObstacles,
+          true,
+        );
+        if (vis.visible && !vis.occluded && vis.visibilityScore >= 0.45) {
+          clear.push(p);
+        }
+      }
+      return clear.length >= 2 ? clear : [];
+    };
+
+    this.visibleSparrowPerches = filterPerches(this.sparrowPerches);
+    this.visibleOwlPerches = filterPerches(this.owlPerches);
+  }
+
+  private pickClearGroundSpotForAnimal(
+    originX: number,
+    originZ: number,
+    validator: (x: number, z: number) => boolean,
+    seedOffset: number,
+  ): { x: number; z: number } | null {
+    const candidates: Array<{ x: number; z: number }> = [];
+    // Curated scenic foreground & mid-valley clearing grid + ring around current position
+    const baseSpots: Array<[number, number]> = [
+      [-11.5, 11.2],
+      [-6.8, 12.6],
+      [-2.2, 11.5],
+      [2.6, 12.2],
+      [7.4, 10.6],
+      [11.8, 8.8],
+      [-9.5, 4.2],
+      [-3.5, 4.5],
+      [4.2, 3.8],
+      [9.6, 2.4],
+      [-7.2, -3.6],
+      [0.4, -4.8],
+      [6.8, -3.2],
+      [-14.2, 7.6],
+      [14.0, 5.2],
+      [0.8, 14.2],
+    ];
+    const phase = (this.elapsed * 0.37 + seedOffset * 1.13) % (Math.PI * 2);
+    for (let i = 0; i < 6; i++) {
+      const ang = phase + (i / 6) * Math.PI * 2;
+      const dist = 4.5 + (i % 3) * 2.8;
+      baseSpots.push([originX + Math.cos(ang) * dist, originZ + Math.sin(ang) * dist]);
+    }
+
+    for (let i = 0; i < baseSpots.length; i++) {
+      const [cx, cz] = baseSpots[i];
+      if (validator(cx, cz)) {
+        candidates.push({ x: cx, z: cz });
+      }
+    }
+    if (candidates.length === 0) return null;
+
+    const picked = pickBestVisibleWorldTarget(
+      candidates,
+      (pt) => this.projectWorldToNdc(pt.x, groundHeightAt(pt.x, pt.z) + 0.45, pt.z),
+      this.desktopObstacles,
+      true,
+    );
+    if (!picked || picked.evaluation.occluded || picked.evaluation.visibilityScore < 0.55) {
+      return null;
+    }
+    return picked.target;
+  }
+
+  private guideAnimalsAwayFromDesktopObstacles(pondExtent: number): void {
+    if (
+      !this.desktopAvoidanceEnabled ||
+      this.desktopObstacles.length === 0 ||
+      this.animalFollowTarget !== null
+    ) {
+      return;
+    }
+
+    this.refreshVisibleBirdPerches();
+
+    const isPointOccluded = (x: number, y: number, z: number): boolean => {
+      const proj = this.projectWorldToNdc(x, y, z);
+      if (!proj.inFront) return false;
+      const vis = evaluateScreenVisibilityAtNdc(
+        proj.ndcX,
+        proj.ndcY,
+        this.desktopObstacles,
+        true,
+      );
+      return vis.occluded;
+    };
+
+    // 1. Little Fox
+    if (this.foxState.activity !== 'sleep') {
+      const posOccluded = isPointOccluded(
+        this.foxState.x,
+        groundHeightAt(this.foxState.x, this.foxState.z) + 0.45,
+        this.foxState.z,
+      );
+      const targetOccluded = isPointOccluded(
+        this.foxState.targetX,
+        groundHeightAt(this.foxState.targetX, this.foxState.targetZ) + 0.45,
+        this.foxState.targetZ,
+      );
+      const foxStationary =
+        this.foxState.activity === 'survey' ||
+        this.foxState.activity === 'sit' ||
+        this.foxState.activity === 'sniff';
+      if ((foxStationary && posOccluded) || (!foxStationary && targetOccluded)) {
+        const spot = this.pickClearGroundSpotForAnimal(
+          this.foxState.x,
+          this.foxState.z,
+          (cx, cz) => isValidFoxPosition(cx, cz, pondExtent, this.animalObstacles),
+          1,
+        );
+        if (spot) {
+          this.foxState = {
+            ...this.foxState,
+            activity: foxStationary ? 'walk' : this.foxState.activity,
+            targetX: spot.x,
+            targetZ: spot.z,
+            lookAtX: spot.x,
+            lookAtZ: spot.z,
+            stateTimer: foxStationary ? 0 : this.foxState.stateTimer,
+            stateDuration: foxStationary ? 7.5 : this.foxState.stateDuration,
+          };
+        }
+      }
+    }
+
+    // 2. Little Spotted Deer
+    if (this.deerState.activity !== 'sleep') {
+      const posOccluded = isPointOccluded(
+        this.deerState.x,
+        groundHeightAt(this.deerState.x, this.deerState.z) + 0.75,
+        this.deerState.z,
+      );
+      const targetOccluded = isPointOccluded(
+        this.deerState.targetX,
+        groundHeightAt(this.deerState.targetX, this.deerState.targetZ) + 0.75,
+        this.deerState.targetZ,
+      );
+      const deerStationary =
+        this.deerState.activity === 'idle' ||
+        this.deerState.activity === 'graze' ||
+        this.deerState.activity === 'alert';
+      if ((deerStationary && posOccluded) || (!deerStationary && targetOccluded)) {
+        const spot = this.pickClearGroundSpotForAnimal(
+          this.deerState.x,
+          this.deerState.z,
+          (cx, cz) => isValidDeerPosition(cx, cz, pondExtent, this.animalObstacles),
+          2,
+        );
+        if (spot) {
+          this.deerState = {
+            ...this.deerState,
+            activity: deerStationary ? 'walk' : this.deerState.activity,
+            targetX: spot.x,
+            targetZ: spot.z,
+            stateTimer: deerStationary ? 0 : this.deerState.stateTimer,
+            stateDuration: deerStationary ? 8.0 : this.deerState.stateDuration,
+          };
+        }
+      }
+    }
+
+    // 3. Meadow Rabbits
+    for (let i = 0; i < this.rabbitStates.length; i++) {
+      const r = this.rabbitStates[i];
+      if (r.activity === 'sleep') continue;
+      const posOccluded = isPointOccluded(r.x, groundHeightAt(r.x, r.z) + 0.3, r.z);
+      const targetOccluded = isPointOccluded(
+        r.targetX,
+        groundHeightAt(r.targetX, r.targetZ) + 0.3,
+        r.targetZ,
+      );
+      const stationary =
+        r.activity === 'idle' || r.activity === 'forage' || r.activity === 'periscope';
+      if ((stationary && posOccluded) || (!stationary && targetOccluded)) {
+        const spot = this.pickClearGroundSpotForAnimal(
+          r.x,
+          r.z,
+          (cx, cz) => isValidRabbitPosition(cx, cz, pondExtent, this.animalObstacles),
+          10 + i,
+        );
+        if (spot) {
+          this.rabbitStates[i] = {
+            ...r,
+            activity: stationary ? 'hop' : r.activity,
+            targetX: spot.x,
+            targetZ: spot.z,
+            stateTimer: stationary ? 0 : r.stateTimer,
+            stateDuration: stationary ? 6.0 : r.stateDuration,
+          };
+        }
+      }
+    }
+
+    // 4. Eurasian Tree Sparrows (redirect occluded perched/ground birds to visible spot)
+    for (let i = 0; i < this.sparrowStates.length; i++) {
+      const s = this.sparrowStates[i];
+      if (s.activity === 'sleep' || s.activity === 'fly' || s.activity === 'flutter') continue;
+      if (isPointOccluded(s.x, s.y + 0.2, s.z)) {
+        const spot = this.pickClearGroundSpotForAnimal(
+          s.x,
+          s.z,
+          (cx, cz) => isValidSparrowGroundSpot(cx, cz, pondExtent, this.animalObstacles),
+          20 + i,
+        );
+        if (spot) {
+          this.sparrowStates[i] = triggerSparrowInterest(
+            s,
+            spot.x,
+            spot.z,
+            false,
+            pondExtent,
+            this.animalObstacles,
+          );
+        }
+      }
+    }
+
+    // 5. Nocturnal Owls (when awake at night and perched behind a widget/icon, glide to a clear branch)
+    if (this.timeOfDay === 'night' && this.visibleOwlPerches.length > 0) {
+      for (let i = 0; i < this.owlStates.length; i++) {
+        const o = this.owlStates[i];
+        if (o.activity === 'sleep' || o.activity === 'glide' || o.activity === 'swoop') continue;
+        if (isPointOccluded(o.x, o.y + 0.25, o.z)) {
+          const picked = pickBestVisibleWorldTarget(
+            this.visibleOwlPerches,
+            (p) => this.projectWorldToNdc(p.x, p.y, p.z),
+            this.desktopObstacles,
+            true,
+          );
+          if (picked && !picked.evaluation.occluded) {
+            this.owlStates[i] = triggerOwlInterest(
+              o,
+              picked.target.x,
+              picked.target.z,
+              false,
+              this.visibleOwlPerches,
+            );
+          }
+        }
+      }
+    }
+
+    // 6. Nocturnal Hedgehogs
+    for (let i = 0; i < this.hedgehogStates.length; i++) {
+      const h = this.hedgehogStates[i];
+      if (h.activity === 'sleep') continue;
+      const posOccluded = isPointOccluded(h.x, groundHeightAt(h.x, h.z) + 0.25, h.z);
+      const targetOccluded = isPointOccluded(
+        h.targetX,
+        groundHeightAt(h.targetX, h.targetZ) + 0.25,
+        h.targetZ,
+      );
+      const stationary = h.activity === 'forage' || h.activity === 'sniff';
+      if ((stationary && posOccluded) || (!stationary && targetOccluded)) {
+        const spot = this.pickClearGroundSpotForAnimal(
+          h.x,
+          h.z,
+          (cx, cz) => isValidHedgehogPosition(cx, cz, pondExtent, this.animalObstacles),
+          30 + i,
+        );
+        if (spot) {
+          this.hedgehogStates[i] = {
+            ...h,
+            activity: stationary ? 'waddle' : h.activity,
+            targetX: spot.x,
+            targetZ: spot.z,
+            stateTimer: stationary ? 0 : h.stateTimer,
+            stateDuration: stationary ? 7.2 : h.stateDuration,
+          };
+        }
+      }
+    }
+  }
+
   private handleResize(): void {
     if (this.disposed) return;
     const width = Math.max(this.container.clientWidth, 320);
     const height = Math.max(this.container.clientHeight, 320);
     this.camera.aspect = width / height;
-    this.camera.updateProjectionMatrix();
+    if (this.hasActiveViewOffset || this.desktopAvoidanceEnabled) {
+      this.applyCameraViewOffset();
+    } else {
+      this.camera.updateProjectionMatrix();
+    }
     this.renderer.setSize(width, height);
   }
 
@@ -6202,6 +6587,12 @@ export class StorybookWorld {
           });
         }
       }
+      const activeSparrowPerches =
+        this.desktopAvoidanceEnabled &&
+        this.timeOfDay === 'day' &&
+        this.visibleSparrowPerches.length >= 2
+          ? this.visibleSparrowPerches
+          : this.sparrowPerches;
       for (let sub = 0; sub < animalSubsteps; sub++) {
         this.sparrowStates[i] = stepSparrowBehavior(this.sparrowStates[i], animalStepDt, {
           weather: this.weather,
@@ -6210,7 +6601,7 @@ export class StorybookWorld {
           pondExtent: effectivePondExtent,
           appleSpots: this.foxAppleSpotScratch,
           peerPositions: this.sparrowPeerScratch,
-          perches: this.sparrowPerches,
+          perches: activeSparrowPerches,
           obstacles: this.animalObstacles,
         });
       }
@@ -6222,13 +6613,19 @@ export class StorybookWorld {
     }
 
     // 5. Nocturnal Woodland Owls (sleep perched by their tree hollows in daytime, glide silently at night)
+    const activeOwlPerches =
+      this.desktopAvoidanceEnabled &&
+      this.timeOfDay === 'night' &&
+      this.visibleOwlPerches.length >= 2
+        ? this.visibleOwlPerches
+        : this.owlPerches;
     for (let i = 0; i < this.owlStates.length; i++) {
       for (let sub = 0; sub < animalSubsteps; sub++) {
         this.owlStates[i] = stepOwlBehavior(this.owlStates[i], animalStepDt, {
           weather: this.weather,
           timeOfDay: this.timeOfDay,
           windStrength: this.smoothWindStrength,
-          perches: this.owlPerches,
+          perches: activeOwlPerches,
         });
       }
       const oState = this.owlStates[i];
@@ -6423,6 +6820,45 @@ export class StorybookWorld {
     }
 
     this.controls.update();
+
+    // Smoothly interpolate camera.setViewOffset for desktop obstacle avoidance
+    const nextOffsetX = THREE.MathUtils.damp(
+      this.currentCamViewOffsetX,
+      this.targetCamViewOffsetX,
+      4.8,
+      safeDt,
+    );
+    const nextOffsetY = THREE.MathUtils.damp(
+      this.currentCamViewOffsetY,
+      this.targetCamViewOffsetY,
+      4.8,
+      safeDt,
+    );
+    const offsetDelta =
+      Math.abs(nextOffsetX - this.currentCamViewOffsetX) +
+      Math.abs(nextOffsetY - this.currentCamViewOffsetY);
+    this.currentCamViewOffsetX = nextOffsetX;
+    this.currentCamViewOffsetY = nextOffsetY;
+    if (
+      offsetDelta > 1e-5 ||
+      (!this.desktopAvoidanceEnabled &&
+        this.hasActiveViewOffset &&
+        Math.abs(nextOffsetX) < 1e-4 &&
+        Math.abs(nextOffsetY) < 1e-4)
+    ) {
+      this.applyCameraViewOffset();
+    }
+
+    // Periodically nudge active animals out from behind desktop icons/widgets into clear view
+    if (this.desktopAvoidanceEnabled && this.desktopObstacles.length > 0) {
+      this.animalAvoidanceTimer += safeDt;
+      if (this.animalAvoidanceTimer >= 1.2) {
+        this.animalAvoidanceTimer = 0;
+        this.guideAnimalsAwayFromDesktopObstacles(effectivePondExtent);
+      }
+    } else {
+      this.animalAvoidanceTimer = 0;
+    }
 
     // Keep mouse-panned camera & orbit focus cleanly inside world bounds and hugging local terrain height
     if (!this.animalFollowTarget && !this.cameraTransitionActive) {

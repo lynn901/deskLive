@@ -21,6 +21,10 @@ import {
   Trees,
   Maximize2,
   Move,
+  LayoutGrid,
+  ScanEye,
+  Monitor,
+  ShieldAlert,
 } from 'lucide-react';
 import type { ForestEnvironmentConfig } from '../scene/realEnvLogic';
 import type { GeoLocationChoice } from '../services/localEnvironmentService';
@@ -28,6 +32,12 @@ import { LocalEnvironmentPopover } from './LocalEnvironmentPopover';
 import { WorldAreaPopover } from './WorldAreaPopover';
 import { TERRAIN_PRESETS, type TerrainPresetId } from '../scene/terrainMath';
 import { formatWorldAreaLabel } from '../scene/worldScaleLogic';
+import {
+  DESKTOP_SIMULATION_PRESETS,
+  type DesktopSimulationPresetId,
+  type UiSafeMargins,
+} from '../scene/desktopAvoidanceLogic';
+import type { DesktopAppMode, DesktopEnvSyncStatus } from '../desktop/macosBridge';
 import {
   CAMERA_PRESETS,
   PRECIPITATION_INTENSITY_MAX,
@@ -106,6 +116,28 @@ interface ControlDockProps {
   onToggleWorldAreaOpen: () => void;
   onCloseWorldArea: () => void;
   onWorldAreaScaleChange: (nextScale: number) => void;
+  isMacOSHost: boolean;
+  desktopMode: DesktopAppMode;
+  onSetDesktopMode: (mode: DesktopAppMode) => void;
+  desktopAvoidanceEnabled: boolean;
+  onToggleDesktopAvoidance: () => void;
+  desktopDebugOverlay: boolean;
+  onToggleDesktopDebugOverlay: () => void;
+  desktopSimPreset: DesktopSimulationPresetId;
+  onDesktopSimPresetChange: (preset: DesktopSimulationPresetId) => void;
+  desktopObstacleCount: number;
+  hasAccessibilityPermission: boolean;
+  onOpenPermissionSettings: (kind: 'accessibility' | 'location') => void;
+  uiSafeMargins: UiSafeMargins;
+  autoTerrainPreset: boolean;
+  onToggleAutoTerrainPreset: (next: boolean) => void;
+  envSyncStatus: DesktopEnvSyncStatus | null;
+  onUpdateEnvSync: (opts: {
+    writeEnvFiles?: boolean;
+    syncLaunchctl?: boolean;
+    applyTerrainPreset?: boolean;
+  }) => void;
+  activeEnvVars: Record<string, string>;
   hud: WorldHudSnapshot;
 }
 
@@ -238,6 +270,24 @@ export function ControlDock({
   onToggleWorldAreaOpen,
   onCloseWorldArea,
   onWorldAreaScaleChange,
+  isMacOSHost,
+  desktopMode,
+  onSetDesktopMode,
+  desktopAvoidanceEnabled,
+  onToggleDesktopAvoidance,
+  desktopDebugOverlay,
+  onToggleDesktopDebugOverlay,
+  desktopSimPreset,
+  onDesktopSimPresetChange,
+  desktopObstacleCount,
+  hasAccessibilityPermission,
+  onOpenPermissionSettings,
+  uiSafeMargins,
+  autoTerrainPreset,
+  onToggleAutoTerrainPreset,
+  envSyncStatus,
+  onUpdateEnvSync,
+  activeEnvVars,
   hud,
 }: ControlDockProps) {
   const isNight = timeOfDay === 'night';
@@ -262,7 +312,12 @@ export function ControlDock({
 
   return (
     <div
-      className="pointer-events-none fixed inset-x-0 bottom-2.5 z-20 flex flex-col items-center px-3 sm:bottom-3.5"
+      className="pointer-events-none fixed inset-x-0 z-20 flex flex-col items-center"
+      style={{
+        bottom: `${uiSafeMargins.dockBottomPx}px`,
+        paddingLeft: `${uiSafeMargins.dockLeftPx}px`,
+        paddingRight: `${uiSafeMargins.dockRightPx}px`,
+      }}
       data-testid="control-dock"
       data-prop-count={hud.propCount}
       data-camera-preset={cameraPreset}
@@ -303,6 +358,10 @@ export function ControlDock({
       data-world-area={worldAreaScale.toFixed(1)}
       data-explore-pan={explorePanMode}
       data-camera-target={`${hud.cameraTargetX.toFixed(1)},${hud.cameraTargetZ.toFixed(1)}`}
+      data-desktop-mode={desktopMode}
+      data-desktop-avoidance={desktopAvoidanceEnabled}
+      data-desktop-debug={desktopDebugOverlay}
+      data-desktop-obstacles={desktopObstacleCount}
     >
       {/* Floating Local Real-World Environment Popover */}
       <LocalEnvironmentPopover
@@ -312,6 +371,13 @@ export function ControlDock({
         loading={realEnvLoading}
         error={realEnvError}
         config={realEnvConfig}
+        isMacOSHost={isMacOSHost}
+        autoTerrainPreset={autoTerrainPreset}
+        onToggleAutoTerrainPreset={onToggleAutoTerrainPreset}
+        envSyncStatus={envSyncStatus}
+        onUpdateEnvSync={onUpdateEnvSync}
+        onOpenPermissionSettings={isMacOSHost ? onOpenPermissionSettings : undefined}
+        activeEnvVars={activeEnvVars}
         onClose={onCloseRealEnv}
         onSyncCurrentLocation={onSyncCurrentLocation}
         onSelectLocation={onSelectRealEnvLocation}
@@ -458,6 +524,94 @@ export function ControlDock({
                         : '当地实境'}
                   </span>
                 </button>
+
+                {/* Desktop Obstacle Avoidance toggle */}
+                <button
+                  type="button"
+                  onClick={onToggleDesktopAvoidance}
+                  aria-pressed={desktopAvoidanceEnabled}
+                  title="自动避开桌面文件、文件夹、小组件与 Dock，将绘本主景观与小动物移至清晰可视区域"
+                  className={`inline-flex min-h-[30px] items-center gap-1 rounded-lg border px-2 py-0.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#3D6940] ${
+                    desktopAvoidanceEnabled
+                      ? isNight
+                        ? 'border-[#7EB68E]/45 bg-[#2B5242] text-[#FAF8EC] shadow-xs'
+                        : 'border-[#365E3B]/40 bg-[#365E3B] text-[#FAF8EC] shadow-xs'
+                      : subtleBtn
+                  }`}
+                >
+                  <LayoutGrid className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>
+                    桌面避让{desktopAvoidanceEnabled && desktopObstacleCount > 0 ? ` · ${desktopObstacleCount}` : ''}
+                  </span>
+                </button>
+
+                {/* Avoidance Debug Visualization Overlay toggle */}
+                <button
+                  type="button"
+                  onClick={onToggleDesktopDebugOverlay}
+                  aria-pressed={desktopDebugOverlay}
+                  title="显示/隐藏桌面文件、小组件与主构图安全区的调试标注框"
+                  className={`inline-flex min-h-[30px] items-center gap-1 rounded-lg border px-2 py-0.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#3D6940] ${
+                    desktopDebugOverlay
+                      ? isNight
+                        ? 'border-emerald-400/45 bg-[#1E4738] text-[#D7FBE8] shadow-xs'
+                        : 'border-emerald-700/40 bg-[#2C5E44] text-[#FAF8EC] shadow-xs'
+                      : subtleBtn
+                  }`}
+                >
+                  <ScanEye className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>避让视图</span>
+                </button>
+
+                {/* Browser-side Desktop Obstacle Simulation Preset selector */}
+                {!isMacOSHost && (desktopAvoidanceEnabled || desktopDebugOverlay) && (
+                  <label className="inline-flex items-center gap-1">
+                    <span className="sr-only">模拟桌面布局预设</span>
+                    <select
+                      aria-label="模拟桌面布局预设"
+                      value={desktopSimPreset}
+                      onChange={(e) =>
+                        onDesktopSimPresetChange(e.target.value as DesktopSimulationPresetId)
+                      }
+                      className={`min-h-[30px] rounded-lg border px-2 py-0.5 text-xs font-medium outline-none transition-colors ${subtleBtn}`}
+                    >
+                      {DESKTOP_SIMULATION_PRESETS.map((preset) => (
+                        <option key={preset.id} value={preset.id}>
+                          模拟：{preset.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+
+                {/* macOS Host quick actions: Accessibility permission hint & return to wallpaper mode */}
+                {isMacOSHost && !hasAccessibilityPermission && desktopAvoidanceEnabled && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenPermissionSettings('accessibility')}
+                    title="授予辅助功能权限以精确检测每个桌面文件与文件夹位置"
+                    className={`inline-flex min-h-[30px] items-center gap-1 rounded-lg border px-2 py-0.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      isNight
+                        ? 'border-amber-400/35 bg-[#3B2B1C] text-amber-200 hover:bg-[#4A3623]'
+                        : 'border-amber-700/30 bg-[#FBF2E1] text-[#7D4B16] hover:bg-[#F5E6CB]'
+                    }`}
+                  >
+                    <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>开启精确检测</span>
+                  </button>
+                )}
+
+                {isMacOSHost && desktopMode === 'interactive' && (
+                  <button
+                    type="button"
+                    onClick={() => onSetDesktopMode('wallpaper')}
+                    title="返回纯净桌面壁纸模式"
+                    className={`inline-flex min-h-[30px] items-center gap-1 rounded-lg border px-2 py-0.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${subtleBtn}`}
+                  >
+                    <Monitor className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>壁纸模式</span>
+                  </button>
+                )}
               </div>
 
               {/* Right group: Day/Night + Weather scenes + Camera presets + Reset + Audio */}

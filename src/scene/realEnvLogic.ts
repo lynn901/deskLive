@@ -6,6 +6,32 @@ import {
   type TimeOfDay,
   type WeatherType,
 } from './physicsLogic';
+import type { TerrainPresetId } from './terrainMath';
+
+export type DesktopSeasonKey = 'spring' | 'summer' | 'autumn' | 'winter';
+
+export const STANDARD_DESKLIVE_ENV_KEYS = [
+  'DESKLIVE_LOCATION',
+  'DESKLIVE_REGION',
+  'DESKLIVE_LAT',
+  'DESKLIVE_LON',
+  'DESKLIVE_ELEVATION_M',
+  'DESKLIVE_TIMEZONE',
+  'DESKLIVE_WEATHER',
+  'DESKLIVE_WEATHER_CODE',
+  'DESKLIVE_TEMP_C',
+  'DESKLIVE_CLOUD_PCT',
+  'DESKLIVE_PRECIP_MM',
+  'DESKLIVE_WIND_KMH',
+  'DESKLIVE_WIND_DIR_DEG',
+  'DESKLIVE_IS_DAY',
+  'DESKLIVE_SEASON',
+  'DESKLIVE_MOON_PHASE',
+  'DESKLIVE_TERRAIN_PRESET',
+] as const;
+
+export type DesktopEnvKey = (typeof STANDARD_DESKLIVE_ENV_KEYS)[number];
+export type DesktopEnvVariables = Record<DesktopEnvKey, string>;
 
 export interface RealWeatherObservation {
   /** WMO weather interpretation code (0..99). */
@@ -33,6 +59,8 @@ export interface RealEnvironmentSnapshot {
   regionLabel?: string;
   latitude: number;
   longitude: number;
+  /** Optional site elevation above sea level in meters (e.g. from Open-Meteo `elevation`). */
+  elevationM?: number;
   /** Local UTC offset in seconds at the target location (e.g. +28800 for UTC+8, -28800 for UTC-8). */
   utcOffsetSeconds: number;
   timezone?: string;
@@ -69,14 +97,22 @@ export interface ForestEnvironmentConfig {
   source: 'gps' | 'ip' | 'manual';
   latitude: number;
   longitude: number;
+  elevationM?: number;
+  timezone: string;
   isSouthernHemisphere: boolean;
   localDateLabel: string;
   localTimeLabel: string;
   temperatureC: number;
   windSpeedKmh: number;
+  windDirectionFromDeg: number;
   windDirectionLabel: string;
+  weatherCode: number;
+  cloudCoverPct: number;
+  precipitationMm: number;
   weatherLabel: string;
   seasonLabel: string;
+  seasonKey: DesktopSeasonKey;
+  recommendedTerrainPreset: TerrainPresetId;
   solarTerm: string;
   moonPhaseLabel: string;
   /** Ready-to-apply StorybookWorld parameters */
@@ -90,6 +126,8 @@ export interface ForestEnvironmentConfig {
   snowIntensity: number;
   windStrength: number;
   windDirectionDeg: number;
+  /** Standardized DESKLIVE_* environment variables matching Bridge Contract v1. */
+  envVars: DesktopEnvVariables;
 }
 
 export interface LocalWallClockParts {
@@ -113,6 +151,86 @@ function clamp(val: number, min: number, max: number): number {
 
 function pad2(n: number): string {
   return String(Math.floor(n)).padStart(2, '0');
+}
+
+function formatUtcOffsetTimezone(utcOffsetSeconds: number): string {
+  const safeOffset = Number.isFinite(utcOffsetSeconds) ? Math.round(utcOffsetSeconds) : 0;
+  const sign = safeOffset >= 0 ? '+' : '-';
+  const absMin = Math.round(Math.abs(safeOffset) / 60);
+  const hours = Math.floor(absMin / 60);
+  const minutes = absMin % 60;
+  return `UTC${sign}${pad2(hours)}:${pad2(minutes)}`;
+}
+
+/**
+ * Recommends a 3D terrain preset ('highland' | 'valley' | 'plains') based on geographic elevation
+ * and climate cues:
+ * - >= 750 m elevation (or sub-arctic alpine cold plateau) -> 'highland'
+ * - <= 65 m elevation (coastal deltas, river plains, low flatlands) -> 'plains'
+ * - intermediate hills / basins / unknown elevation -> 'valley'
+ */
+export function recommendTerrainPresetForLocation(input: {
+  elevationM?: number;
+  latitude: number;
+  longitude?: number;
+  weather?: RealWeatherObservation;
+}): TerrainPresetId {
+  const elev = input.elevationM;
+  if (typeof elev === 'number' && Number.isFinite(elev)) {
+    if (elev >= 750) return 'highland';
+    if (elev <= 65) return 'plains';
+    return 'valley';
+  }
+  const absLat = Math.abs(Number.isFinite(input.latitude) ? input.latitude : 0);
+  if (absLat >= 60 && (input.weather?.temperatureC ?? 10) <= 2) {
+    return 'highland';
+  }
+  return 'valley';
+}
+
+/**
+ * Sanitizes and escapes a string for safe inclusion inside POSIX shell single quotes (`'...'`).
+ * Control characters (NUL/CR/LF) are neutralized so a value can never break out of an `export` line.
+ */
+export function escapePosixShellSingleQuoted(value: string): string {
+  const cleaned = String(value)
+    .replace(/\0/g, '')
+    .replace(/[\r\n]+/g, ' ');
+  return `'${cleaned.replace(/'/g, "'\\''")}'`;
+}
+
+/**
+ * Formats a `DESKLIVE_*` environment variable dictionary as a POSIX-compliant shell script
+ * (`export KEY='value'`), strictly rejecting unsafe key names and quoting all values.
+ */
+export function formatShellEnvExports(
+  envVars: Record<string, string>,
+  options: { includeHeader?: boolean } = {},
+): string {
+  const validKeyPattern = /^[A-Z_][A-Z0-9_]*$/;
+  const standardSet = new Set<string>(STANDARD_DESKLIVE_ENV_KEYS);
+  const orderedKeys: string[] = [];
+
+  for (const key of STANDARD_DESKLIVE_ENV_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(envVars, key)) {
+      orderedKeys.push(key);
+    }
+  }
+  const extraKeys = Object.keys(envVars)
+    .filter((k) => !standardSet.has(k) && validKeyPattern.test(k))
+    .sort();
+  orderedKeys.push(...extraKeys);
+
+  const lines: string[] = [];
+  if (options.includeHeader !== false) {
+    lines.push('# DeskLive live geographic & weather environment variables');
+  }
+  for (const key of orderedKeys) {
+    if (!validKeyPattern.test(key)) continue;
+    const rawVal = envVars[key] ?? '';
+    lines.push(`export ${key}=${escapePosixShellSingleQuoted(rawVal)}`);
+  }
+  return lines.join('\n');
 }
 
 /**
@@ -387,11 +505,96 @@ export function mapWmoWeatherToForest(obs: RealWeatherObservation): MappedForest
 }
 
 /**
+ * Builds the standardized 17 `DESKLIVE_*` environment variables defined in Bridge Contract v1
+ * from a real-world location & weather snapshot.
+ */
+export function buildDesktopEnvVariables(
+  snapshot: RealEnvironmentSnapshot,
+  options: {
+    currentWorldDay?: number;
+    terrainPreset?: TerrainPresetId;
+  } = {},
+): DesktopEnvVariables {
+  const currentYearIdx = Math.max(
+    0,
+    Math.floor((options.currentWorldDay ?? 0) / DAYS_PER_YEAR),
+  );
+  const { worldDay } = computeEcologicalWorldDay(
+    snapshot.observedAt,
+    snapshot.latitude,
+    snapshot.utcOffsetSeconds,
+    currentYearIdx,
+  );
+  const worldDate = formatWorldDate(worldDay);
+  const celestial = computeRealCelestialPosition(
+    snapshot.observedAt,
+    snapshot.latitude,
+    snapshot.longitude,
+    snapshot.utcOffsetSeconds,
+    snapshot.weather.isDay,
+  );
+  const mappedWeather = mapWmoWeatherToForest(snapshot.weather);
+  const seasonKeyMap: Record<'春' | '夏' | '秋' | '冬', DesktopSeasonKey> = {
+    春: 'spring',
+    夏: 'summer',
+    秋: 'autumn',
+    冬: 'winter',
+  };
+  const recommendedTerrain =
+    options.terrainPreset ??
+    recommendTerrainPresetForLocation({
+      elevationM: snapshot.elevationM,
+      latitude: snapshot.latitude,
+      longitude: snapshot.longitude,
+      weather: snapshot.weather,
+    });
+  const timezone =
+    snapshot.timezone?.trim() || formatUtcOffsetTimezone(snapshot.utcOffsetSeconds);
+  const elevationRounded =
+    typeof snapshot.elevationM === 'number' && Number.isFinite(snapshot.elevationM)
+      ? Math.round(snapshot.elevationM)
+      : 0;
+  const windDirNorm =
+    Math.round(((snapshot.weather.windDirectionFromDeg % 360) + 360) % 360) % 360;
+
+  return {
+    DESKLIVE_LOCATION: snapshot.locationName,
+    DESKLIVE_REGION: snapshot.regionLabel ?? '',
+    DESKLIVE_LAT: clamp(snapshot.latitude, -90, 90).toFixed(4),
+    DESKLIVE_LON: clamp(snapshot.longitude, -180, 180).toFixed(4),
+    DESKLIVE_ELEVATION_M: String(elevationRounded),
+    DESKLIVE_TIMEZONE: timezone,
+    DESKLIVE_WEATHER: mappedWeather.weather,
+    DESKLIVE_WEATHER_CODE: String(Math.round(snapshot.weather.weatherCode)),
+    DESKLIVE_TEMP_C: Number.isFinite(snapshot.weather.temperatureC)
+      ? snapshot.weather.temperatureC.toFixed(1)
+      : '0.0',
+    DESKLIVE_CLOUD_PCT: String(Math.round(clamp(snapshot.weather.cloudCoverPct, 0, 100))),
+    DESKLIVE_PRECIP_MM: Math.max(
+      0,
+      Number.isFinite(snapshot.weather.precipitationMm)
+        ? snapshot.weather.precipitationMm
+        : 0,
+    ).toFixed(2),
+    DESKLIVE_WIND_KMH: Math.max(
+      0,
+      Number.isFinite(snapshot.weather.windSpeedKmh) ? snapshot.weather.windSpeedKmh : 0,
+    ).toFixed(1),
+    DESKLIVE_WIND_DIR_DEG: String(windDirNorm),
+    DESKLIVE_IS_DAY: celestial.timeOfDay === 'day' ? '1' : '0',
+    DESKLIVE_SEASON: seasonKeyMap[worldDate.seasonName],
+    DESKLIVE_MOON_PHASE: clamp(celestial.moonPhase, 0, 1).toFixed(2),
+    DESKLIVE_TERRAIN_PRESET: recommendedTerrain,
+  };
+}
+
+/**
  * Builds a complete, ready-to-apply 3D forest configuration from a real-world location & weather snapshot.
  */
 export function buildLocalEnvironmentConfig(
   snapshot: RealEnvironmentSnapshot,
   currentWorldDay = 0,
+  overrideEnvVars?: Record<string, string>,
 ): ForestEnvironmentConfig {
   const clock = getLocalWallClockParts(snapshot.observedAt, snapshot.utcOffsetSeconds);
   const currentYearIdx = Math.max(0, Math.floor(currentWorldDay / DAYS_PER_YEAR));
@@ -417,6 +620,33 @@ export function buildLocalEnvironmentConfig(
     秋: '秋季',
     冬: '冬季',
   };
+  const seasonKeyMap: Record<'春' | '夏' | '秋' | '冬', DesktopSeasonKey> = {
+    春: 'spring',
+    夏: 'summer',
+    秋: 'autumn',
+    冬: 'winter',
+  };
+
+  const recommendedTerrainPreset = recommendTerrainPresetForLocation({
+    elevationM: snapshot.elevationM,
+    latitude: snapshot.latitude,
+    longitude: snapshot.longitude,
+    weather: snapshot.weather,
+  });
+  const timezone =
+    snapshot.timezone?.trim() || formatUtcOffsetTimezone(snapshot.utcOffsetSeconds);
+  const baseEnvVars = buildDesktopEnvVariables(snapshot, {
+    currentWorldDay,
+    terrainPreset: recommendedTerrainPreset,
+  });
+  const envVars: DesktopEnvVariables = { ...baseEnvVars };
+  if (overrideEnvVars) {
+    for (const key of STANDARD_DESKLIVE_ENV_KEYS) {
+      if (typeof overrideEnvVars[key] === 'string') {
+        envVars[key] = overrideEnvVars[key];
+      }
+    }
+  }
 
   return {
     locationName: snapshot.locationName,
@@ -424,14 +654,26 @@ export function buildLocalEnvironmentConfig(
     source: snapshot.source,
     latitude: snapshot.latitude,
     longitude: snapshot.longitude,
+    elevationM:
+      typeof snapshot.elevationM === 'number' && Number.isFinite(snapshot.elevationM)
+        ? Math.round(snapshot.elevationM)
+        : undefined,
+    timezone,
     isSouthernHemisphere,
     localDateLabel: `${clock.month}月${clock.day}日`,
     localTimeLabel: `${pad2(clock.hour)}:${pad2(clock.minute)}`,
     temperatureC: Math.round(snapshot.weather.temperatureC),
     windSpeedKmh: Math.round(snapshot.weather.windSpeedKmh),
+    windDirectionFromDeg:
+      Math.round(((snapshot.weather.windDirectionFromDeg % 360) + 360) % 360) % 360,
     windDirectionLabel: formatWindDirectionLabel(snapshot.weather.windDirectionFromDeg),
+    weatherCode: Math.round(snapshot.weather.weatherCode),
+    cloudCoverPct: Math.round(clamp(snapshot.weather.cloudCoverPct, 0, 100)),
+    precipitationMm: Math.max(0, snapshot.weather.precipitationMm),
     weatherLabel: mappedWeather.weatherLabel,
     seasonLabel: seasonWordMap[worldDate.seasonName],
+    seasonKey: seasonKeyMap[worldDate.seasonName],
+    recommendedTerrainPreset,
     solarTerm: worldDate.solarTerm,
     moonPhaseLabel: celestial.moonPhaseLabel,
     worldDay,
@@ -444,5 +686,6 @@ export function buildLocalEnvironmentConfig(
     snowIntensity: mappedWeather.snowIntensity,
     windStrength: mappedWeather.windStrength,
     windDirectionDeg: mappedWeather.windDirectionDeg,
+    envVars,
   };
 }

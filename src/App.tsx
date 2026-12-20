@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { StorybookWorld, type WorldHudSnapshot } from './scene/StorybookWorld';
 import { INITIAL_WORLD_DAY } from './scene/ecologyLogic';
 import {
@@ -12,6 +12,7 @@ import {
   type WeatherType,
 } from './scene/physicsLogic';
 import { ControlDock } from './components/ControlDock';
+import { DesktopAvoidanceOverlay } from './components/DesktopAvoidanceOverlay';
 import type { TerrainPresetId } from './scene/terrainMath';
 import { clampWorldAreaMultiplier } from './scene/worldScaleLogic';
 import {
@@ -23,6 +24,25 @@ import {
   fetchRealEnvironmentForLocation,
   type GeoLocationChoice,
 } from './services/localEnvironmentService';
+import {
+  computeDesktopAvoidanceLayout,
+  computeUiSafeMargins,
+  getDesktopSimulationPreset,
+  type DesktopObstacleRect,
+  type DesktopSimulationPresetId,
+} from './scene/desktopAvoidanceLogic';
+import {
+  isMacOSDesktopHost,
+  requestHostRefreshLocation,
+  sendHostOpenPermissionSettings,
+  sendHostSelectLocation,
+  sendHostSetMode,
+  sendHostUpdateAvoidance,
+  sendHostUpdateEnvSync,
+  subscribeMacOSHostMessages,
+  type DesktopAppMode,
+  type DesktopEnvSyncStatus,
+} from './desktop/macosBridge';
 
 const INITIAL_HUD: WorldHudSnapshot = {
   propCount: 6,
@@ -105,10 +125,63 @@ export default function App() {
   const [worldAreaOpen, setWorldAreaOpen] = useState(false);
   const prevTerrainPresetRef = useRef<TerrainPresetId>('valley');
 
+  // macOS Desktop Host, Wallpaper/Interactive Mode, Obstacle Avoidance & Env Sync
+  const isMacOSHost = isMacOSDesktopHost();
+  const [desktopMode, setDesktopMode] = useState<DesktopAppMode>(
+    isMacOSHost ? 'wallpaper' : 'interactive',
+  );
+  const [desktopAvoidanceEnabled, setDesktopAvoidanceEnabled] = useState<boolean>(isMacOSHost);
+  const [desktopDebugOverlay, setDesktopDebugOverlay] = useState<boolean>(false);
+  const [desktopSimPreset, setDesktopSimPreset] = useState<DesktopSimulationPresetId>('none');
+  const [hostObstacles, setHostObstacles] = useState<DesktopObstacleRect[]>([]);
+  const [hasAccessibilityPermission, setHasAccessibilityPermission] = useState<boolean>(true);
+  const [autoTerrainPreset, setAutoTerrainPreset] = useState<boolean>(false);
+  const [envSyncStatus, setEnvSyncStatus] = useState<DesktopEnvSyncStatus | null>(null);
+  const [hostEnvVars, setHostEnvVars] = useState<Record<string, string> | null>(null);
+  const [viewportSize, setViewportSize] = useState<{ width: number; height: number }>(() => ({
+    width: typeof window !== 'undefined' ? window.innerWidth : 1280,
+    height: typeof window !== 'undefined' ? window.innerHeight : 800,
+  }));
+
   const realEnvLocationRef = useRef<GeoLocationChoice | null>(null);
   const realEnvAbortRef = useRef<AbortController | null>(null);
+  const hostRefreshTimerRef = useRef<number | null>(null);
+  const autoTerrainPresetRef = useRef(autoTerrainPreset);
+  autoTerrainPresetRef.current = autoTerrainPreset;
   const hudWorldDayRef = useRef(INITIAL_WORLD_DAY);
   hudWorldDayRef.current = hud.worldDay;
+
+  const activeObstacles = useMemo<DesktopObstacleRect[]>(() => {
+    if (isMacOSHost) return hostObstacles;
+    return getDesktopSimulationPreset(desktopSimPreset).obstacles;
+  }, [isMacOSHost, hostObstacles, desktopSimPreset]);
+
+  const avoidanceLayout = useMemo(
+    () => computeDesktopAvoidanceLayout(activeObstacles, desktopAvoidanceEnabled),
+    [activeObstacles, desktopAvoidanceEnabled],
+  );
+
+  const uiSafeMargins = useMemo(
+    () =>
+      computeUiSafeMargins(
+        activeObstacles,
+        viewportSize.width,
+        viewportSize.height,
+        desktopAvoidanceEnabled,
+      ),
+    [activeObstacles, viewportSize.width, viewportSize.height, desktopAvoidanceEnabled],
+  );
+
+  const activeEnvVars = useMemo<Record<string, string>>(() => {
+    const base: Record<string, string> = {
+      ...(realEnvConfig?.envVars ?? {}),
+      ...(hostEnvVars ?? {}),
+    };
+    if (Object.keys(base).length > 0 && !hostEnvVars?.DESKLIVE_TERRAIN_PRESET) {
+      base.DESKLIVE_TERRAIN_PRESET = terrainPreset;
+    }
+    return base;
+  }, [realEnvConfig, hostEnvVars, terrainPreset]);
 
   const activeAngle = timeOfDay === 'night' ? nightAngle : dayAngle;
 
@@ -130,6 +203,8 @@ export default function App() {
     timeSpeed,
     cameraPreset,
     worldDay: INITIAL_WORLD_DAY,
+    desktopObstacles: [] as DesktopObstacleRect[],
+    desktopAvoidanceEnabled: isMacOSHost,
   });
   latestEnvRef.current = {
     windSweepEnabled,
@@ -148,6 +223,8 @@ export default function App() {
     timeSpeed,
     cameraPreset,
     worldDay: hud.worldDay,
+    desktopObstacles: activeObstacles,
+    desktopAvoidanceEnabled,
   };
   const hasMountedWorldOnceRef = useRef(false);
 
@@ -233,8 +310,13 @@ export default function App() {
       } else if (env.cameraPreset !== 'storybook') {
         world.setCameraPreset(env.cameraPreset);
       }
+      world.setDesktopAvoidance(env.desktopObstacles, env.desktopAvoidanceEnabled);
     } else {
       hasMountedWorldOnceRef.current = true;
+      world.setDesktopAvoidance(
+        latestEnvRef.current.desktopObstacles,
+        latestEnvRef.current.desktopAvoidanceEnabled,
+      );
     }
 
     return () => {
@@ -242,6 +324,81 @@ export default function App() {
       worldRef.current = null;
     };
   }, [terrainPreset, worldAreaScale]);
+
+  // Sync desktop avoidance layout into Three.js world whenever obstacles or enabled state change
+  useEffect(() => {
+    worldRef.current?.setDesktopAvoidance(activeObstacles, desktopAvoidanceEnabled);
+  }, [activeObstacles, desktopAvoidanceEnabled]);
+
+  // Track viewport size for responsive UI safe margin calculation
+  useEffect(() => {
+    const onResize = () => {
+      setViewportSize({ width: window.innerWidth, height: window.innerHeight });
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  // Subscribe to macOS native host bridge messages (Bridge Contract v1)
+  useEffect(() => {
+    const unsubscribe = subscribeMacOSHostMessages((msg) => {
+      if (msg.type === 'desktop-obstacles') {
+        setHostObstacles(Array.isArray(msg.payload.obstacles) ? msg.payload.obstacles : []);
+        setHasAccessibilityPermission(Boolean(msg.payload.hasAccessibilityPermission));
+        return;
+      }
+
+      if (msg.type === 'desktop-mode') {
+        setDesktopMode(msg.payload.mode);
+        setDesktopAvoidanceEnabled(Boolean(msg.payload.avoidanceEnabled));
+        setDesktopDebugOverlay(Boolean(msg.payload.debugOverlay));
+        return;
+      }
+
+      if (msg.type === 'desktop-env') {
+        if (hostRefreshTimerRef.current !== null) {
+          window.clearTimeout(hostRefreshTimerRef.current);
+          hostRefreshTimerRef.current = null;
+        }
+        setRealEnvLoading(false);
+        const p = msg.payload;
+        setEnvSyncStatus(p.syncStatus);
+        setHostEnvVars(p.envVars ?? null);
+        realEnvLocationRef.current = {
+          name: p.locationName,
+          regionLabel: p.regionLabel,
+          latitude: p.latitude,
+          longitude: p.longitude,
+          source: p.source,
+        };
+        const cfg = buildLocalEnvironmentConfig(
+          {
+            locationName: p.locationName,
+            regionLabel: p.regionLabel,
+            latitude: p.latitude,
+            longitude: p.longitude,
+            elevationM: p.elevationM,
+            utcOffsetSeconds: p.utcOffsetSeconds,
+            timezone: p.timezone,
+            observedAt: new Date(),
+            source: p.source,
+            weather: p.weather,
+          },
+          hudWorldDayRef.current,
+          p.envVars,
+        );
+        applyRealEnvironmentConfig(cfg);
+      }
+    });
+
+    return () => {
+      unsubscribe();
+      if (hostRefreshTimerRef.current !== null) {
+        window.clearTimeout(hostRefreshTimerRef.current);
+        hostRefreshTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Keyboard shortcut: H to toggle Zen/Collapsed dock mode
   useEffect(() => {
@@ -260,6 +417,16 @@ export default function App() {
     setRealEnvConfig(cfg);
     setRealEnvLive(true);
     setRealEnvError(null);
+
+    if (autoTerrainPresetRef.current) {
+      const targetTerrain =
+        cfg.envVars.DESKLIVE_TERRAIN_PRESET === 'highland' ||
+        cfg.envVars.DESKLIVE_TERRAIN_PRESET === 'plains' ||
+        cfg.envVars.DESKLIVE_TERRAIN_PRESET === 'valley'
+          ? cfg.envVars.DESKLIVE_TERRAIN_PRESET
+          : cfg.recommendedTerrainPreset;
+      setTerrainPreset((prev) => (prev === targetTerrain ? prev : targetTerrain));
+    }
 
     // Pause accelerated ecological timeline so the forest stays locked to the real current season
     setTimeSpeed(0);
@@ -291,6 +458,25 @@ export default function App() {
   };
 
   const syncLocationEnvironment = async (location: GeoLocationChoice) => {
+    if (isMacOSHost) {
+      setRealEnvLoading(true);
+      setRealEnvError(null);
+      sendHostSelectLocation({
+        name: location.name,
+        regionLabel: location.regionLabel,
+        latitude: location.latitude,
+        longitude: location.longitude,
+      });
+      if (hostRefreshTimerRef.current !== null) {
+        window.clearTimeout(hostRefreshTimerRef.current);
+      }
+      hostRefreshTimerRef.current = window.setTimeout(() => {
+        hostRefreshTimerRef.current = null;
+        setRealEnvLoading(false);
+      }, 10000);
+      return;
+    }
+
     realEnvAbortRef.current?.abort();
     const controller = new AbortController();
     realEnvAbortRef.current = controller;
@@ -306,6 +492,7 @@ export default function App() {
         regionLabel: snapshot.regionLabel,
       };
       const cfg = buildLocalEnvironmentConfig(snapshot, hudWorldDayRef.current);
+      setHostEnvVars(null);
       applyRealEnvironmentConfig(cfg);
     } catch (err) {
       if (controller.signal.aborted) return;
@@ -320,6 +507,20 @@ export default function App() {
   };
 
   const handleSyncCurrentLocation = async () => {
+    if (isMacOSHost) {
+      setRealEnvLoading(true);
+      setRealEnvError(null);
+      requestHostRefreshLocation();
+      if (hostRefreshTimerRef.current !== null) {
+        window.clearTimeout(hostRefreshTimerRef.current);
+      }
+      hostRefreshTimerRef.current = window.setTimeout(() => {
+        hostRefreshTimerRef.current = null;
+        setRealEnvLoading(false);
+      }, 10000);
+      return;
+    }
+
     realEnvAbortRef.current?.abort();
     const controller = new AbortController();
     realEnvAbortRef.current = controller;
@@ -337,6 +538,7 @@ export default function App() {
         regionLabel: snapshot.regionLabel,
       };
       const cfg = buildLocalEnvironmentConfig(snapshot, hudWorldDayRef.current);
+      setHostEnvVars(null);
       applyRealEnvironmentConfig(cfg);
     } catch {
       if (controller.signal.aborted) return;
@@ -350,6 +552,10 @@ export default function App() {
   };
 
   const handleRefreshRealEnv = () => {
+    if (isMacOSHost) {
+      void handleSyncCurrentLocation();
+      return;
+    }
     if (realEnvLocationRef.current) {
       void syncLocationEnvironment(realEnvLocationRef.current);
     } else {
@@ -357,16 +563,88 @@ export default function App() {
     }
   };
 
-  // Gently refresh live weather & local celestial time every 5 minutes while live sync is enabled
+  const handleToggleDesktopAvoidance = () => {
+    setDesktopAvoidanceEnabled((prev) => {
+      const next = !prev;
+      if (next && !isMacOSHost && desktopSimPreset === 'none') {
+        setDesktopSimPreset('right-icons-left-widget');
+      }
+      if (isMacOSHost) {
+        sendHostUpdateAvoidance({ enabled: next });
+      }
+      return next;
+    });
+  };
+
+  const handleToggleDesktopDebugOverlay = () => {
+    setDesktopDebugOverlay((prev) => {
+      const next = !prev;
+      if (next && !isMacOSHost && desktopSimPreset === 'none') {
+        setDesktopSimPreset('right-icons-left-widget');
+      }
+      if (isMacOSHost) {
+        sendHostUpdateAvoidance({ debugOverlay: next });
+      }
+      return next;
+    });
+  };
+
+  const handleSetDesktopMode = (mode: DesktopAppMode) => {
+    setDesktopMode(mode);
+    if (isMacOSHost) {
+      sendHostSetMode(mode);
+    }
+  };
+
+  const handleToggleAutoTerrainPreset = (next: boolean) => {
+    setAutoTerrainPreset(next);
+    if (next && realEnvConfig) {
+      setTerrainPreset(realEnvConfig.recommendedTerrainPreset);
+    }
+    if (isMacOSHost) {
+      sendHostUpdateEnvSync({ applyTerrainPreset: next });
+    }
+  };
+
+  const handleUpdateEnvSync = (opts: {
+    writeEnvFiles?: boolean;
+    syncLaunchctl?: boolean;
+    applyTerrainPreset?: boolean;
+  }) => {
+    setEnvSyncStatus((prev) =>
+      prev
+        ? {
+            ...prev,
+            writeEnvFiles: opts.writeEnvFiles ?? prev.writeEnvFiles,
+            syncLaunchctl: opts.syncLaunchctl ?? prev.syncLaunchctl,
+          }
+        : {
+            writeEnvFiles: opts.writeEnvFiles ?? true,
+            syncLaunchctl: opts.syncLaunchctl ?? false,
+            envFilePath: '~/.config/desklive/env.sh',
+          },
+    );
+    if (isMacOSHost) {
+      sendHostUpdateEnvSync(opts);
+    }
+  };
+
+  const handleOpenPermissionSettings = (kind: 'accessibility' | 'location') => {
+    if (isMacOSHost) {
+      sendHostOpenPermissionSettings(kind);
+    }
+  };
+
+  // Gently refresh live weather & local celestial time every 5 minutes while live sync is enabled in browser
   useEffect(() => {
-    if (!realEnvLive || !realEnvLocationRef.current) return;
+    if (isMacOSHost || !realEnvLive || !realEnvLocationRef.current) return;
     const id = window.setInterval(() => {
       if (realEnvLocationRef.current) {
         void syncLocationEnvironment(realEnvLocationRef.current);
       }
     }, 5 * 60 * 1000);
     return () => window.clearInterval(id);
-  }, [realEnvLive]);
+  }, [isMacOSHost, realEnvLive]);
 
   // Cancel any in-flight geolocation/weather request on unmount
   useEffect(() => {
@@ -607,6 +885,7 @@ export default function App() {
   };
 
   const isNight = timeOfDay === 'night';
+  const isWallpaperMode = desktopMode === 'wallpaper';
 
   return (
     <main
@@ -615,6 +894,8 @@ export default function App() {
       data-time-of-day={timeOfDay}
       data-terrain={terrainPreset}
       data-world-area={worldAreaScale.toFixed(1)}
+      data-desktop-mode={desktopMode}
+      data-desktop-avoidance={desktopAvoidanceEnabled}
     >
       {/* Dedicated isolated WebGL canvas container */}
       <div
@@ -623,27 +904,44 @@ export default function App() {
         aria-label="手绘水彩风格 3D 互动山谷画布"
       />
 
-      {/* Minimal unobtrusive top-left title & quiet hint sitting cleanly in the open sky */}
-      <header className="pointer-events-none fixed top-4 left-4 z-10 max-w-[90vw] sm:top-6 sm:left-7">
-        <h1
-          className={`font-storybook text-xl font-semibold tracking-wide transition-colors sm:text-2xl ${
-            isNight ? 'text-[#F6F3E4]' : 'text-[#1E2B22]'
-          }`}
+      {/* Optional Desktop Obstacle & Safe Composition Zone Debug Visualization */}
+      <DesktopAvoidanceOverlay
+        visible={desktopDebugOverlay}
+        isNight={isNight}
+        layout={avoidanceLayout}
+        isMacOSHost={isMacOSHost}
+        hasAccessibilityPermission={hasAccessibilityPermission}
+      />
+
+      {/* Minimal unobtrusive top-left title & quiet hint (hidden in pure wallpaper mode) */}
+      {!isWallpaperMode && (
+        <header
+          className="pointer-events-none fixed z-10 max-w-[90vw] transition-[top,left] duration-300"
+          style={{
+            top: `${uiSafeMargins.headerTopPx}px`,
+            left: `${uiSafeMargins.headerLeftPx}px`,
+          }}
         >
-          绿野绘卷
-        </h1>
-        <p
-          className={`mt-1 text-xs leading-relaxed transition-colors sm:text-[13px] ${
-            isNight ? 'text-[#C9D8E2]' : 'text-[#2E4032]'
-          }`}
-        >
-          {windSweepEnabled
-            ? '在山谷中点击或拖拽扫过清风，吹动林木与落叶随风摇曳'
-            : explorePanMode
-              ? '左键拖拽平移漫游全图 · 右键拖拽旋转视角 · 双击远方快速前往'
-              : '左键拖拽旋转 · 右键拖拽或双击远方漫游全图 · 滚轮缩放视角'}
-        </p>
-      </header>
+          <h1
+            className={`font-storybook text-xl font-semibold tracking-wide transition-colors sm:text-2xl ${
+              isNight ? 'text-[#F6F3E4]' : 'text-[#1E2B22]'
+            }`}
+          >
+            绿野绘卷
+          </h1>
+          <p
+            className={`mt-1 text-xs leading-relaxed transition-colors sm:text-[13px] ${
+              isNight ? 'text-[#C9D8E2]' : 'text-[#2E4032]'
+            }`}
+          >
+            {windSweepEnabled
+              ? '在山谷中点击或拖拽扫过清风，吹动林木与落叶随风摇曳'
+              : explorePanMode
+                ? '左键拖拽平移漫游全图 · 右键拖拽旋转视角 · 双击远方快速前往'
+                : '左键拖拽旋转 · 右键拖拽或双击远方漫游全图 · 滚轮缩放视角'}
+          </p>
+        </header>
+      )}
 
       {/* Graceful fallback if WebGL context is ever lost */}
       {contextLost && (
@@ -669,69 +967,89 @@ export default function App() {
         </div>
       )}
 
-      {/* Unified Collapsible Bottom Control Dock */}
-      <ControlDock
-        collapsed={collapsed}
-        onToggleCollapse={() => setCollapsed((v) => !v)}
-        windSweepEnabled={windSweepEnabled}
-        onWindSweepToggle={handleWindSweepToggle}
-        explorePanMode={explorePanMode}
-        onExplorePanToggle={handleExplorePanToggle}
-        windStrength={windStrength}
-        onWindStrengthChange={handleWindChange}
-        windDirectionDeg={windDirectionDeg}
-        onWindDirectionChange={handleWindDirectionChange}
-        timeOfDay={timeOfDay}
-        onTimeOfDayChange={handleTimeOfDayChange}
-        moonPhase={moonPhase}
-        onMoonPhaseChange={handleMoonPhaseChange}
-        onCycleMoonPhasePreset={handleCycleMoonPhasePreset}
-        sunElevationDeg={activeAngle.elevation}
-        onSunElevationChange={handleSunElevationChange}
-        sunAzimuthDeg={activeAngle.azimuth}
-        onSunAzimuthChange={handleSunAzimuthChange}
-        onCycleSunPreset={handleCycleSunPreset}
-        gravityMode={gravityMode}
-        onGravityModeToggle={handleGravityToggle}
-        weather={weather}
-        onWeatherChange={handleWeatherChange}
-        rainIntensity={rainIntensity}
-        onRainIntensityChange={handleRainIntensityChange}
-        onCycleRainIntensityPreset={handleCycleRainIntensityPreset}
-        snowIntensity={snowIntensity}
-        onSnowIntensityChange={handleSnowIntensityChange}
-        onCycleSnowIntensityPreset={handleCycleSnowIntensityPreset}
-        cameraPreset={cameraPreset}
-        onCameraPresetChange={handleCameraChange}
-        audioEnabled={audioEnabled}
-        onToggleAudio={handleToggleAudio}
-        audioVolume={audioVolume}
-        onAudioVolumeChange={handleAudioVolumeChange}
-        timeSpeed={timeSpeed}
-        onToggleTimePlay={handleToggleTimePlay}
-        onCycleTimeSpeed={handleCycleTimeSpeed}
-        onWorldDayChange={handleWorldDayChange}
-        onResetProps={handleResetProps}
-        realEnvLive={realEnvLive}
-        realEnvLoading={realEnvLoading}
-        realEnvError={realEnvError}
-        realEnvConfig={realEnvConfig}
-        realEnvOpen={realEnvOpen}
-        onToggleRealEnvOpen={handleToggleRealEnvOpen}
-        onCloseRealEnv={() => setRealEnvOpen(false)}
-        onSyncCurrentLocation={() => void handleSyncCurrentLocation()}
-        onSelectRealEnvLocation={(loc) => void syncLocationEnvironment(loc)}
-        onRefreshRealEnv={handleRefreshRealEnv}
-        onDisableRealEnvLive={() => setRealEnvLive(false)}
-        terrainPreset={terrainPreset}
-        onTerrainPresetChange={handleTerrainPresetChange}
-        worldAreaScale={worldAreaScale}
-        worldAreaOpen={worldAreaOpen}
-        onToggleWorldAreaOpen={handleToggleWorldAreaOpen}
-        onCloseWorldArea={() => setWorldAreaOpen(false)}
-        onWorldAreaScaleChange={handleWorldAreaScaleChange}
-        hud={hud}
-      />
+      {/* Unified Collapsible Bottom Control Dock (hidden in pure wallpaper mode) */}
+      {!isWallpaperMode && (
+        <ControlDock
+          collapsed={collapsed}
+          onToggleCollapse={() => setCollapsed((v) => !v)}
+          windSweepEnabled={windSweepEnabled}
+          onWindSweepToggle={handleWindSweepToggle}
+          explorePanMode={explorePanMode}
+          onExplorePanToggle={handleExplorePanToggle}
+          windStrength={windStrength}
+          onWindStrengthChange={handleWindChange}
+          windDirectionDeg={windDirectionDeg}
+          onWindDirectionChange={handleWindDirectionChange}
+          timeOfDay={timeOfDay}
+          onTimeOfDayChange={handleTimeOfDayChange}
+          moonPhase={moonPhase}
+          onMoonPhaseChange={handleMoonPhaseChange}
+          onCycleMoonPhasePreset={handleCycleMoonPhasePreset}
+          sunElevationDeg={activeAngle.elevation}
+          onSunElevationChange={handleSunElevationChange}
+          sunAzimuthDeg={activeAngle.azimuth}
+          onSunAzimuthChange={handleSunAzimuthChange}
+          onCycleSunPreset={handleCycleSunPreset}
+          gravityMode={gravityMode}
+          onGravityModeToggle={handleGravityToggle}
+          weather={weather}
+          onWeatherChange={handleWeatherChange}
+          rainIntensity={rainIntensity}
+          onRainIntensityChange={handleRainIntensityChange}
+          onCycleRainIntensityPreset={handleCycleRainIntensityPreset}
+          snowIntensity={snowIntensity}
+          onSnowIntensityChange={handleSnowIntensityChange}
+          onCycleSnowIntensityPreset={handleCycleSnowIntensityPreset}
+          cameraPreset={cameraPreset}
+          onCameraPresetChange={handleCameraChange}
+          audioEnabled={audioEnabled}
+          onToggleAudio={handleToggleAudio}
+          audioVolume={audioVolume}
+          onAudioVolumeChange={handleAudioVolumeChange}
+          timeSpeed={timeSpeed}
+          onToggleTimePlay={handleToggleTimePlay}
+          onCycleTimeSpeed={handleCycleTimeSpeed}
+          onWorldDayChange={handleWorldDayChange}
+          onResetProps={handleResetProps}
+          realEnvLive={realEnvLive}
+          realEnvLoading={realEnvLoading}
+          realEnvError={realEnvError}
+          realEnvConfig={realEnvConfig}
+          realEnvOpen={realEnvOpen}
+          onToggleRealEnvOpen={handleToggleRealEnvOpen}
+          onCloseRealEnv={() => setRealEnvOpen(false)}
+          onSyncCurrentLocation={() => void handleSyncCurrentLocation()}
+          onSelectRealEnvLocation={(loc) => void syncLocationEnvironment(loc)}
+          onRefreshRealEnv={handleRefreshRealEnv}
+          onDisableRealEnvLive={() => setRealEnvLive(false)}
+          terrainPreset={terrainPreset}
+          onTerrainPresetChange={handleTerrainPresetChange}
+          worldAreaScale={worldAreaScale}
+          worldAreaOpen={worldAreaOpen}
+          onToggleWorldAreaOpen={handleToggleWorldAreaOpen}
+          onCloseWorldArea={() => setWorldAreaOpen(false)}
+          onWorldAreaScaleChange={handleWorldAreaScaleChange}
+          isMacOSHost={isMacOSHost}
+          desktopMode={desktopMode}
+          onSetDesktopMode={handleSetDesktopMode}
+          desktopAvoidanceEnabled={desktopAvoidanceEnabled}
+          onToggleDesktopAvoidance={handleToggleDesktopAvoidance}
+          desktopDebugOverlay={desktopDebugOverlay}
+          onToggleDesktopDebugOverlay={handleToggleDesktopDebugOverlay}
+          desktopSimPreset={desktopSimPreset}
+          onDesktopSimPresetChange={setDesktopSimPreset}
+          desktopObstacleCount={activeObstacles.length}
+          hasAccessibilityPermission={hasAccessibilityPermission}
+          onOpenPermissionSettings={handleOpenPermissionSettings}
+          uiSafeMargins={uiSafeMargins}
+          autoTerrainPreset={autoTerrainPreset}
+          onToggleAutoTerrainPreset={handleToggleAutoTerrainPreset}
+          envSyncStatus={envSyncStatus}
+          onUpdateEnvSync={handleUpdateEnvSync}
+          activeEnvVars={activeEnvVars}
+          hud={hud}
+        />
+      )}
     </main>
   );
 }
