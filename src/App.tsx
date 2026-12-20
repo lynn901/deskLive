@@ -13,6 +13,7 @@ import {
 } from './scene/physicsLogic';
 import { ControlDock } from './components/ControlDock';
 import type { TerrainPresetId } from './scene/terrainMath';
+import { clampWorldAreaMultiplier } from './scene/worldScaleLogic';
 import {
   buildLocalEnvironmentConfig,
   type ForestEnvironmentConfig,
@@ -97,6 +98,9 @@ export default function App() {
   const [realEnvConfig, setRealEnvConfig] = useState<ForestEnvironmentConfig | null>(null);
   const [realEnvOpen, setRealEnvOpen] = useState(false);
   const [terrainPreset, setTerrainPreset] = useState<TerrainPresetId>('valley');
+  const [worldAreaScale, setWorldAreaScale] = useState<number>(1.0);
+  const [worldAreaOpen, setWorldAreaOpen] = useState(false);
+  const prevTerrainPresetRef = useRef<TerrainPresetId>('valley');
 
   const realEnvLocationRef = useRef<GeoLocationChoice | null>(null);
   const realEnvAbortRef = useRef<AbortController | null>(null);
@@ -120,6 +124,7 @@ export default function App() {
     audioEnabled,
     audioVolume,
     timeSpeed,
+    cameraPreset,
     worldDay: INITIAL_WORLD_DAY,
   });
   latestEnvRef.current = {
@@ -136,6 +141,7 @@ export default function App() {
     audioEnabled,
     audioVolume,
     timeSpeed,
+    cameraPreset,
     worldDay: hud.worldDay,
   };
   const hasMountedWorldOnceRef = useRef(false);
@@ -178,20 +184,24 @@ export default function App() {
     });
   });
 
-  // Mount Three.js + Cannon-es world for active terrainPreset; never tear down on normal HUD updates
+  // Mount Three.js + Cannon-es world for active terrainPreset & worldAreaScale; never tear down on normal HUD updates
   useEffect(() => {
     const mount = canvasMountRef.current;
     if (!mount) return;
+
+    const terrainChanged = prevTerrainPresetRef.current !== terrainPreset;
+    prevTerrainPresetRef.current = terrainPreset;
 
     const world = new StorybookWorld(
       mount,
       (snapshot) => onHudRef.current(snapshot),
       () => setContextLost(true),
       terrainPreset,
+      worldAreaScale,
     );
     worldRef.current = world;
 
-    // When switching between terrains after initial mount, carry over active weather, season, celestial & audio settings
+    // When switching terrains or area scale after initial mount, carry over active weather, season, celestial & audio settings
     if (hasMountedWorldOnceRef.current) {
       const env = latestEnvRef.current;
       world.setWindSweepEnabled(env.windSweepEnabled);
@@ -210,7 +220,11 @@ export default function App() {
       if (env.audioEnabled) {
         world.setAudioEnabled(true);
       }
-      setCameraPreset('storybook');
+      if (terrainChanged) {
+        setCameraPreset('storybook');
+      } else if (env.cameraPreset !== 'storybook') {
+        world.setCameraPreset(env.cameraPreset);
+      }
     } else {
       hasMountedWorldOnceRef.current = true;
     }
@@ -219,7 +233,7 @@ export default function App() {
       world.dispose();
       worldRef.current = null;
     };
-  }, [terrainPreset]);
+  }, [terrainPreset, worldAreaScale]);
 
   // Keyboard shortcut: H to toggle Zen/Collapsed dock mode
   useEffect(() => {
@@ -547,6 +561,27 @@ export default function App() {
     setTerrainPreset(next);
   };
 
+  const handleWorldAreaScaleChange = (nextScale: number) => {
+    const safe = clampWorldAreaMultiplier(nextScale);
+    setWorldAreaScale((prev) => (Math.abs(prev - safe) < 0.05 ? prev : safe));
+  };
+
+  const handleToggleRealEnvOpen = () => {
+    setRealEnvOpen((v) => {
+      const next = !v;
+      if (next) setWorldAreaOpen(false);
+      return next;
+    });
+  };
+
+  const handleToggleWorldAreaOpen = () => {
+    setWorldAreaOpen((v) => {
+      const next = !v;
+      if (next) setRealEnvOpen(false);
+      return next;
+    });
+  };
+
   const isNight = timeOfDay === 'night';
 
   return (
@@ -555,6 +590,7 @@ export default function App() {
       data-state={contextLost ? 'context-lost' : 'ready'}
       data-time-of-day={timeOfDay}
       data-terrain={terrainPreset}
+      data-world-area={worldAreaScale.toFixed(1)}
     >
       {/* Dedicated isolated WebGL canvas container */}
       <div
@@ -653,7 +689,7 @@ export default function App() {
         realEnvError={realEnvError}
         realEnvConfig={realEnvConfig}
         realEnvOpen={realEnvOpen}
-        onToggleRealEnvOpen={() => setRealEnvOpen((v) => !v)}
+        onToggleRealEnvOpen={handleToggleRealEnvOpen}
         onCloseRealEnv={() => setRealEnvOpen(false)}
         onSyncCurrentLocation={() => void handleSyncCurrentLocation()}
         onSelectRealEnvLocation={(loc) => void syncLocationEnvironment(loc)}
@@ -661,6 +697,11 @@ export default function App() {
         onDisableRealEnvLive={() => setRealEnvLive(false)}
         terrainPreset={terrainPreset}
         onTerrainPresetChange={handleTerrainPresetChange}
+        worldAreaScale={worldAreaScale}
+        worldAreaOpen={worldAreaOpen}
+        onToggleWorldAreaOpen={handleToggleWorldAreaOpen}
+        onCloseWorldArea={() => setWorldAreaOpen(false)}
+        onWorldAreaScaleChange={handleWorldAreaScaleChange}
         hud={hud}
       />
     </main>

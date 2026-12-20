@@ -15,13 +15,27 @@ import {
   POND_CENTER,
   HERO_LANDMARKS,
   WALKABLE_BOUNDS,
+  WORLD_BOUNDS,
   ANIMAL_ROAM_BOUNDS,
   TERRAIN_PRESETS,
   getActiveTerrainPreset,
   setActiveTerrainPreset,
+  getActiveWorldAreaScale,
+  setActiveWorldAreaScale,
   terrainRockSlopeFactor,
   type AnimalObstacle,
 } from './terrainMath';
+import {
+  MAX_TERRAIN_VERTICES,
+  MAX_TOTAL_FOLIAGE_INSTANCES,
+  MAX_WORLD_GPU_MEMORY_MB,
+  WORLD_AREA_MAX,
+  WORLD_AREA_MIN,
+  WORLD_AREA_PRESETS,
+  clampWorldAreaMultiplier,
+  computeWorldAreaBudget,
+  mapConcentratedAxis,
+} from './worldScaleLogic';
 import * as THREE from 'three';
 import {
   buildShelterBackObstacles,
@@ -3836,6 +3850,126 @@ test('plains woodland terrain preset delivers flat alluvial relief, dense broadl
 
   assert.equal(getActiveTerrainPreset(), 'valley');
   assert.equal(POND_CENTER.x, 8.6);
+});
+
+test('world area scaling (1x–4x) expands terrain & outer forest vistas across all 3 terrains while strictly enforcing OOM-safe vertex, instance, and GPU memory ceilings', () => {
+  // 1. Clamping & budget ceilings across standard -> vast (and extreme out-of-range inputs)
+  assert.equal(clampWorldAreaMultiplier(0.1), WORLD_AREA_MIN);
+  assert.equal(clampWorldAreaMultiplier(99), WORLD_AREA_MAX);
+  assert.equal(clampWorldAreaMultiplier(Number.NaN), WORLD_AREA_MIN);
+  assert.equal(WORLD_AREA_PRESETS.length, 4);
+
+  const b1 = computeWorldAreaBudget(1.0);
+  const b4 = computeWorldAreaBudget(4.0, { isHighland: true });
+  const b4Soft = computeWorldAreaBudget(4.0, { isHighland: true, isSoftwareGl: true });
+
+  assert.equal(b1.terrainWidth, 196);
+  assert.equal(b1.terrainDepth, 166);
+  assert.equal(b4.terrainWidth, 392);
+  assert.equal(b4.terrainDepth, 332);
+  assert.ok(b4.areaHectares >= b1.areaHectares * 3.8, '4x world area should cover ~4x hectares');
+
+  for (const area of [1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0]) {
+    const budget = computeWorldAreaBudget(area, { isHighland: true });
+    assert.ok(
+      budget.vertexCount <= MAX_TERRAIN_VERTICES,
+      `area ${area}x vertexCount ${budget.vertexCount} must stay <= ${MAX_TERRAIN_VERTICES}`,
+    );
+    const maxCombinedInstances =
+      budget.maxBushes +
+      budget.maxCypresses +
+      budget.maxSmallTrees +
+      budget.maxAppleTrees +
+      budget.maxWillowTrees +
+      budget.maxSakuraTrees +
+      budget.maxFlowers;
+    assert.ok(
+      maxCombinedInstances <= MAX_TOTAL_FOLIAGE_INSTANCES,
+      `area ${area}x combined instance cap ${maxCombinedInstances} must stay <= ${MAX_TOTAL_FOLIAGE_INSTANCES}`,
+    );
+    assert.ok(
+      budget.estimatedGpuMemoryMB <= MAX_WORLD_GPU_MEMORY_MB,
+      `area ${area}x estimated GPU memory ${budget.estimatedGpuMemoryMB}MB must stay <= ${MAX_WORLD_GPU_MEMORY_MB}MB`,
+    );
+    assert.ok(budget.cameraFar > budget.skyRadius, 'camera far plane must comfortably clear sky dome radius');
+  }
+  assert.ok(
+    b4Soft.vertexCount <= b4.vertexCount && b4Soft.maxBushes < b4.maxBushes,
+    'software WebGL budget should stay even tighter to prevent memory spikes',
+  );
+
+  // Radial concentration maps [-1, 1] monotonically to [-1, 1] with denser center spacing
+  assert.equal(mapConcentratedAxis(0, b4.radialConcentration), 0);
+  assert.ok(Math.abs(mapConcentratedAxis(1, b4.radialConcentration) - 1) < 1e-6);
+  assert.ok(Math.abs(mapConcentratedAxis(-1, b4.radialConcentration) + 1) < 1e-6);
+  assert.ok(
+    mapConcentratedAxis(0.25, b4.radialConcentration) < 0.25,
+    'radial concentration should pack more terrain vertices near the foreground center',
+  );
+
+  // Overlook camera pulls back gracefully at 4x to showcase the expanded world
+  const overlook1 = getCameraPresetForTerrain('overlook', 'valley', 1.0);
+  const overlook4 = getCameraPresetForTerrain('overlook', 'valley', 4.0);
+  assert.ok(
+    Math.hypot(overlook4.position[0], overlook4.position[1], overlook4.position[2]) >
+      Math.hypot(overlook1.position[0], overlook1.position[1], overlook1.position[2]) * 1.3,
+    'overlook camera should pull back proportionally at 4x area',
+  );
+
+  // 2. Expanded 4x terrain bounds & outer-ring population across all 3 terrain presets
+  try {
+    setActiveWorldAreaScale(4.0);
+    assert.equal(getActiveWorldAreaScale(), 4.0);
+    assert.ok(WORLD_BOUNDS.maxX >= 180, `4x WORLD_BOUNDS.maxX should expand, got ${WORLD_BOUNDS.maxX}`);
+    assert.ok(ANIMAL_ROAM_BOUNDS.maxX > 56, `4x ANIMAL_ROAM_BOUNDS.maxX should expand, got ${ANIMAL_ROAM_BOUNDS.maxX}`);
+
+    for (const preset of ['valley', 'highland', 'plains'] as const) {
+      setActiveTerrainPreset(preset);
+      const budget = computeWorldAreaBudget(4.0, { isHighland: preset === 'highland' });
+      const layout = generateLandscapePlacements(202604, 1337);
+
+      // Every foliage category strictly respects hard OOM caps
+      assert.ok(layout.bushes.length <= budget.maxBushes, `${preset} bushes <= ${budget.maxBushes}`);
+      assert.ok(layout.cypresses.length <= budget.maxCypresses, `${preset} cypresses <= ${budget.maxCypresses}`);
+      assert.ok(layout.smallTrees.length <= budget.maxSmallTrees, `${preset} smallTrees <= ${budget.maxSmallTrees}`);
+      assert.ok(layout.appleTrees.length <= budget.maxAppleTrees, `${preset} appleTrees <= ${budget.maxAppleTrees}`);
+      assert.ok(layout.willowTrees.length <= budget.maxWillowTrees, `${preset} willowTrees <= ${budget.maxWillowTrees}`);
+      assert.ok(layout.sakuraTrees.length <= budget.maxSakuraTrees, `${preset} sakuraTrees <= ${budget.maxSakuraTrees}`);
+      assert.ok(layout.seasonalFlowers.length <= budget.maxFlowers, `${preset} flowers <= ${budget.maxFlowers}`);
+
+      // Outer ring beyond standard 1x perimeter actually contains populated woodland vistas
+      const outerTrees =
+        layout.cypresses.filter((c) => Math.abs(c.x) > 66 || c.z < -78).length +
+        layout.smallTrees.filter((t) => Math.abs(t.x) > 66 || t.z < -78).length +
+        layout.bushes.filter((b) => Math.abs(b.x) > 66 || b.z < -78).length;
+      assert.ok(
+        outerTrees >= 45,
+        `${preset} at 4x should populate outer vista ring beyond 1x perimeter, got ${outerTrees}`,
+      );
+
+      // Finite elevation across far expanded corners and dry outer placements
+      for (const [cx, cz] of [
+        [-165, -165],
+        [165, -165],
+        [-165, 85],
+        [165, 85],
+      ]) {
+        const y = groundHeightAt(cx, cz);
+        assert.ok(Number.isFinite(y), `${preset} outer corner (${cx}, ${cz}) height must be finite`);
+      }
+      for (const b of layout.bushes) {
+        assert.equal(pondDistanceInfo(b.x, b.z).inWater, false, `${preset} bush must stay dry`);
+      }
+    }
+  } finally {
+    setActiveWorldAreaScale(1.0);
+    setActiveTerrainPreset('valley');
+  }
+
+  // Restoring 1.0x returns exact standard world bounds
+  assert.equal(getActiveWorldAreaScale(), 1.0);
+  assert.equal(WORLD_BOUNDS.maxX, 95);
+  assert.equal(ANIMAL_ROAM_BOUNDS.maxX, 54);
 });
 
 

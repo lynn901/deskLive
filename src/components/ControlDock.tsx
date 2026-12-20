@@ -19,11 +19,14 @@ import {
   Loader2,
   Mountain,
   Trees,
+  Maximize2,
 } from 'lucide-react';
 import type { ForestEnvironmentConfig } from '../scene/realEnvLogic';
 import type { GeoLocationChoice } from '../services/localEnvironmentService';
 import { LocalEnvironmentPopover } from './LocalEnvironmentPopover';
+import { WorldAreaPopover } from './WorldAreaPopover';
 import { TERRAIN_PRESETS, type TerrainPresetId } from '../scene/terrainMath';
+import { formatWorldAreaLabel } from '../scene/worldScaleLogic';
 import {
   CAMERA_PRESETS,
   PRECIPITATION_INTENSITY_MAX,
@@ -95,6 +98,11 @@ interface ControlDockProps {
   onDisableRealEnvLive: () => void;
   terrainPreset: TerrainPresetId;
   onTerrainPresetChange: (preset: TerrainPresetId) => void;
+  worldAreaScale: number;
+  worldAreaOpen: boolean;
+  onToggleWorldAreaOpen: () => void;
+  onCloseWorldArea: () => void;
+  onWorldAreaScaleChange: (nextScale: number) => void;
   hud: WorldHudSnapshot;
 }
 
@@ -220,6 +228,11 @@ export function ControlDock({
   onDisableRealEnvLive,
   terrainPreset,
   onTerrainPresetChange,
+  worldAreaScale,
+  worldAreaOpen,
+  onToggleWorldAreaOpen,
+  onCloseWorldArea,
+  onWorldAreaScaleChange,
   hud,
 }: ControlDockProps) {
   const isNight = timeOfDay === 'night';
@@ -282,6 +295,7 @@ export function ControlDock({
       data-real-env-location={realEnvConfig?.locationName ?? ''}
       data-real-env-weather={realEnvConfig?.weatherLabel ?? ''}
       data-terrain={terrainPreset}
+      data-world-area={worldAreaScale.toFixed(1)}
     >
       {/* Floating Local Real-World Environment Popover */}
       <LocalEnvironmentPopover
@@ -296,6 +310,16 @@ export function ControlDock({
         onSelectLocation={onSelectRealEnvLocation}
         onRefreshCurrent={onRefreshRealEnv}
         onDisableLive={onDisableRealEnvLive}
+      />
+
+      {/* Floating World Area Configuration Popover */}
+      <WorldAreaPopover
+        isNight={isNight}
+        isOpen={worldAreaOpen && !collapsed}
+        worldAreaScale={worldAreaScale}
+        isHighland={terrainPreset === 'highland'}
+        onClose={onCloseWorldArea}
+        onApplyWorldAreaScale={onWorldAreaScaleChange}
       />
 
       {/* Collapse / Expand Handle */}
@@ -594,6 +618,25 @@ export function ControlDock({
                     );
                   })}
                 </div>
+
+                <button
+                  type="button"
+                  onClick={onToggleWorldAreaOpen}
+                  aria-expanded={worldAreaOpen}
+                  aria-pressed={worldAreaScale > 1.05}
+                  aria-label={`设置画面面积，当前${formatWorldAreaLabel(worldAreaScale)}`}
+                  title="扩展或设置整个场景画面面积（1× – 4×）"
+                  className={`inline-flex min-h-[26px] items-center gap-1 rounded-lg border px-2 py-0.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#3D6940] ${
+                    worldAreaOpen || worldAreaScale > 1.05
+                      ? isNight
+                        ? 'border-[#7EB68E]/45 bg-[#2B5242] text-[#FAF8EC] shadow-xs'
+                        : 'border-[#365E3B]/40 bg-[#365E3B] text-[#FAF8EC] shadow-xs'
+                      : subtleBtn
+                  }`}
+                >
+                  <Maximize2 className="h-3 w-3 shrink-0" aria-hidden="true" />
+                  <span className="tabular-nums">画幅 {formatWorldAreaLabel(worldAreaScale)}</span>
+                </button>
 
                 <div
                   className={`hidden h-4 w-px sm:block ${isNight ? 'bg-[#C8DAE6]/16' : 'bg-[#1E2B22]/14'}`}

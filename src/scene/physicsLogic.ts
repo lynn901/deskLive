@@ -101,61 +101,76 @@ export const CAMERA_PRESETS: Record<
 export function getCameraPresetForTerrain(
   presetId: CameraPresetId,
   terrain: 'valley' | 'highland' | 'plains',
+  worldAreaScale = 1.0,
 ): {
   label: string;
   position: [number, number, number];
   target: [number, number, number];
 } {
   const base = CAMERA_PRESETS[presetId];
+  let result = base;
   if (terrain === 'highland') {
     if (presetId === 'storybook') {
-      return {
+      result = {
         ...base,
         position: [2.2, 16.4, 37.8],
         target: [-1.0, 9.6, -15.5],
       };
-    }
-    if (presetId === 'meadow') {
-      return {
+    } else if (presetId === 'meadow') {
+      result = {
         ...base,
         position: [7.4, 8.8, 20.6],
         target: [-1.6, 5.4, 9.2],
       };
-    }
-    if (presetId === 'overlook') {
-      return {
+    } else if (presetId === 'overlook') {
+      result = {
         ...base,
         position: [16.8, 22.4, 29.0],
         target: [-2.0, 9.2, -16.0],
       };
     }
-    return base;
-  }
-  if (terrain === 'plains') {
+  } else if (terrain === 'plains') {
     if (presetId === 'storybook') {
-      return {
+      result = {
         ...base,
         position: [-0.8, 10.6, 31.8],
         target: [0.4, 5.2, -16.0],
       };
-    }
-    if (presetId === 'meadow') {
-      return {
+    } else if (presetId === 'meadow') {
+      result = {
         ...base,
         position: [6.4, 6.4, 18.8],
         target: [-1.8, 4.4, 9.6],
       };
-    }
-    if (presetId === 'overlook') {
-      return {
+    } else if (presetId === 'overlook') {
+      result = {
         ...base,
         position: [-15.8, 20.5, 29.5],
         target: [0.8, 4.5, -14.0],
       };
     }
-    return base;
   }
-  return base;
+
+  // Pull back overlook panoramas smoothly on expanded 2x-4x worlds so the wider landscape is framed cleanly
+  const safeArea = Number.isFinite(worldAreaScale) ? Math.max(1.0, Math.min(4.0, worldAreaScale)) : 1.0;
+  if (presetId === 'overlook' && safeArea > 1.02) {
+    const linearBoost = Math.sqrt(safeArea) - 1.0;
+    const pull = 1.0 + linearBoost * 0.72;
+    const lift = 1.0 + linearBoost * 0.56;
+    const [tx, ty, tz] = result.target;
+    const [px, py, pz] = result.position;
+    return {
+      ...result,
+      position: [
+        tx + (px - tx) * pull,
+        ty + (py - ty) * lift,
+        tz + (pz - tz) * pull,
+      ],
+      target: [tx, ty, tz - linearBoost * 10.0],
+    };
+  }
+
+  return result;
 }
 
 /**

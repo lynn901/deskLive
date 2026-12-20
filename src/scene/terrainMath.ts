@@ -1,3 +1,9 @@
+import {
+  WORLD_AREA_MIN,
+  clampWorldAreaMultiplier,
+  computeWorldAreaBudget,
+} from './worldScaleLogic';
+
 export interface Vec2 {
   x: number;
   z: number;
@@ -180,6 +186,8 @@ const TERRAIN_CONFIGS: Record<TerrainPresetId, TerrainGeometryConfig> = {
 };
 
 let activeTerrainPreset: TerrainPresetId = 'valley';
+let activeWorldAreaScale = WORLD_AREA_MIN;
+let activeWorldLinearScale = 1.0;
 let activePondRotation = TERRAIN_CONFIGS.valley.pondRotation;
 let activePondCos = Math.cos(activePondRotation);
 let activePondSin = Math.sin(activePondRotation);
@@ -191,12 +199,12 @@ export const POND_CENTER: { x: number; z: number } = {
   z: TERRAIN_CONFIGS.valley.pondCenter.z,
 };
 
-export const WORLD_BOUNDS = {
+export const WORLD_BOUNDS: { minX: number; maxX: number; minZ: number; maxZ: number } = {
   minX: -95,
   maxX: 95,
   minZ: -100,
   maxZ: 48,
-} as const;
+};
 
 export const WALKABLE_BOUNDS = {
   minX: -14.5,
@@ -210,12 +218,12 @@ export const WALKABLE_BOUNDS = {
  * can freely roam: foreground meadow & flanks, pond banks, midground wooded hollow,
  * left/right forested slopes, sunlit middle orchard hill, and distant mountain ridge.
  */
-export const ANIMAL_ROAM_BOUNDS = {
+export const ANIMAL_ROAM_BOUNDS: { minX: number; maxX: number; minZ: number; maxZ: number } = {
   minX: -54,
   maxX: 54,
   minZ: -68,
   maxZ: 24,
-} as const;
+};
 
 export interface AnimalObstacle {
   x: number;
@@ -234,8 +242,50 @@ export function getActiveTerrainPreset(): TerrainPresetId {
   return activeTerrainPreset;
 }
 
+export function getActiveWorldAreaScale(): number {
+  return activeWorldAreaScale;
+}
+
 /**
- * Switches the active analytical terrain preset (`valley` or `highland`), keeping
+ * Updates the active world area multiplier (1.0x to 4.0x), synchronously scaling
+ * `WORLD_BOUNDS` and `ANIMAL_ROAM_BOUNDS` while keeping the core 1.0x geometry identical.
+ */
+export function setActiveWorldAreaScale(areaMultiplier: number): void {
+  const safeArea = clampWorldAreaMultiplier(areaMultiplier);
+  activeWorldAreaScale = safeArea;
+  const budget = computeWorldAreaBudget(safeArea, {
+    isHighland: activeTerrainPreset === 'highland',
+  });
+  activeWorldLinearScale = budget.linearScale;
+
+  if (safeArea <= 1.01) {
+    WORLD_BOUNDS.minX = -95;
+    WORLD_BOUNDS.maxX = 95;
+    WORLD_BOUNDS.minZ = -100;
+    WORLD_BOUNDS.maxZ = 48;
+    ANIMAL_ROAM_BOUNDS.minX = -54;
+    ANIMAL_ROAM_BOUNDS.maxX = 54;
+    ANIMAL_ROAM_BOUNDS.minZ = -68;
+    ANIMAL_ROAM_BOUNDS.maxZ = 24;
+  } else {
+    const halfW = Math.round(budget.terrainWidth * 0.5 - 3);
+    const halfD = Math.round(budget.terrainDepth * 0.5 - 4);
+    WORLD_BOUNDS.minX = -halfW;
+    WORLD_BOUNDS.maxX = halfW;
+    WORLD_BOUNDS.minZ = budget.terrainCenterZ - halfD;
+    WORLD_BOUNDS.maxZ = budget.terrainCenterZ + halfD;
+
+    const roamExpand = 1 + (budget.linearScale - 1) * 0.72;
+    ANIMAL_ROAM_BOUNDS.minX = -Math.round(54 * roamExpand);
+    ANIMAL_ROAM_BOUNDS.maxX = Math.round(54 * roamExpand);
+    ANIMAL_ROAM_BOUNDS.minZ = -Math.round(68 * roamExpand);
+    ANIMAL_ROAM_BOUNDS.maxZ = Math.round(24 + (budget.linearScale - 1) * 18);
+  }
+  cachedPondWaterY = null;
+}
+
+/**
+ * Switches the active analytical terrain preset (`valley`, `highland`, or `plains`), keeping
  * `POND_CENTER`, `HERO_LANDMARKS`, pond geometry, and cached water elevation in sync.
  */
 export function setActiveTerrainPreset(preset: TerrainPresetId): void {
@@ -402,9 +452,21 @@ function highlandBaseTerrainHeightAt(x: number, z: number): number {
     3.6 * gaussian2D(x, z, -1.0, -73.0, 15.0, 12.0) -
     3.8 * gaussian2D(x, z, -1.0, -63.0, 9.5, 15.0);
 
-  // Natural outer boundary hills so the horizon never ends in a cliff void
-  const outerDist = Math.max(0, Math.hypot(x * 0.85, z + 18) - 64);
-  const outerLift = Math.min(7.0, outerDist * 0.12);
+  // Natural outer boundary hills + extended alpine range when world area is expanded beyond 1x
+  const outerRimRadius = 64 * activeWorldLinearScale;
+  const radialFromCenter = Math.hypot(x * 0.85, z + 18);
+  const outerDist = Math.max(0, radialFromCenter - outerRimRadius);
+  const outerLift = Math.min(7.5, outerDist * 0.12);
+  let extendedRange = 0;
+  if (activeWorldLinearScale > 1.02 && radialFromCenter > 58) {
+    const extT = Math.min(1, (radialFromCenter - 58) / 26);
+    const smoothExt = extT * extT * (3 - 2 * extT);
+    const ridgeWave =
+      Math.sin(x * 0.036 + 0.8) * Math.cos(z * 0.032 - 0.5) * 6.4 +
+      Math.cos(x * 0.022 - z * 0.028) * 4.2 +
+      Math.max(0, -z - 64) * 0.065;
+    extendedRange = smoothExt * (4.2 + ridgeWave);
+  }
 
   let h =
     1.5 +
@@ -417,7 +479,8 @@ function highlandBaseTerrainHeightAt(x: number, z: number): number {
     westAlpinePeak +
     eastAlpinePeak +
     passSaddle +
-    outerLift;
+    outerLift +
+    extendedRange;
 
   // Keep the foreground lakeside terrace & eastern promontory smoothly walkable and scenic
   const fgWeight = gaussian2D(x, z, 0.5, 10.8, 14.8, 5.8);
@@ -458,9 +521,21 @@ function valleyBaseTerrainHeightAt(x: number, z: number): number {
   const farLeftRidge = 9.8 * gaussian2D(x, z, -22, -62, 26, 17);
   const farCenterSaddle = 8.6 * gaussian2D(x, z, -3, -72, 24, 15);
 
-  // Outer perimeter natural hills so the world never terminates in a cliff void
-  const outerDist = Math.max(0, Math.hypot(x * 0.85, z + 18) - 62);
+  // Outer perimeter natural hills + extended pastoral hills when world area is expanded beyond 1x
+  const outerRimRadius = 62 * activeWorldLinearScale;
+  const radialFromCenter = Math.hypot(x * 0.85, z + 18);
+  const outerDist = Math.max(0, radialFromCenter - outerRimRadius);
   const outerLift = Math.min(7.5, outerDist * 0.12);
+  let extendedHills = 0;
+  if (activeWorldLinearScale > 1.02 && radialFromCenter > 58) {
+    const extT = Math.min(1, (radialFromCenter - 58) / 24);
+    const smoothExt = extT * extT * (3 - 2 * extT);
+    const rollingOuter =
+      Math.sin(x * 0.034 - 0.5) * Math.cos(z * 0.031 + 0.3) * 4.4 +
+      Math.sin(x * 0.062 + z * 0.048) * 1.9 +
+      Math.max(0, -z - 68) * 0.045;
+    extendedHills = smoothExt * (3.6 + rollingOuter);
+  }
 
   let h =
     1.8 +
@@ -475,7 +550,8 @@ function valleyBaseTerrainHeightAt(x: number, z: number): number {
     farRightRidge +
     farLeftRidge +
     farCenterSaddle +
-    outerLift;
+    outerLift +
+    extendedHills;
 
   // Gently smooth the hero meadow clearing around the two characters and lone tree
   // tilted softly toward the viewer so the bright sunlit clearing reads clearly
@@ -497,8 +573,8 @@ function plainsBaseTerrainHeightAt(x: number, z: number): number {
   const softEastRise = 0.72 * gaussian2D(x, z, 31.0, -18.0, 22.0, 24.0);
   const softNorthRise = 0.58 * gaussian2D(x, z, -4.0, -48.0, 32.0, 18.0);
 
-  // Subtle distant outer earth berm far beyond the playable forest so horizon treeline rests smoothly against sky
-  const outerDist = Math.max(0, Math.hypot(x * 0.82, z + 20) - 66);
+  // Subtle distant outer earth berm pushed smoothly to expanded perimeter on larger plains
+  const outerDist = Math.max(0, Math.hypot(x * 0.82, z + 20) - 66 * activeWorldLinearScale);
   const outerBerm = Math.min(1.6, outerDist * 0.045);
 
   let h = 3.75 + gentleSwell + softWestRise + softEastRise + softNorthRise + outerBerm;
@@ -803,6 +879,7 @@ export function computeGenerationSeedDispersal(
 export function generateLandscapePlacements(
   seed = 202604,
   recruitmentSeed?: number,
+  options?: { isSoftwareGl?: boolean },
 ): {
   bushes: FoliagePlacement[];
   cypresses: CypressPlacement[];
@@ -814,12 +891,30 @@ export function generateLandscapePlacements(
   footpathStones: Vec2[];
   pondProps: PondPropPlacement[];
 } {
-  if (activeTerrainPreset === 'highland') {
-    return generateHighlandPlacements(seed, recruitmentSeed);
-  }
-  if (activeTerrainPreset === 'plains') {
-    return generatePlainsPlacements(seed, recruitmentSeed);
-  }
+  const baseResult =
+    activeTerrainPreset === 'highland'
+      ? generateHighlandPlacements(seed, recruitmentSeed)
+      : activeTerrainPreset === 'plains'
+        ? generatePlainsPlacements(seed, recruitmentSeed)
+        : generateValleyPlacements(seed, recruitmentSeed);
+
+  return applyOuterAreaVistaAndCaps(baseResult, seed, options?.isSoftwareGl ?? false);
+}
+
+function generateValleyPlacements(
+  seed = 202604,
+  recruitmentSeed?: number,
+): {
+  bushes: FoliagePlacement[];
+  cypresses: CypressPlacement[];
+  smallTrees: SmallTreePlacement[];
+  appleTrees: AppleTreePlacement[];
+  willowTrees: WillowTreePlacement[];
+  sakuraTrees: SakuraTreePlacement[];
+  seasonalFlowers: SeasonalFlowerPlacement[];
+  footpathStones: Vec2[];
+  pondProps: PondPropPlacement[];
+} {
   const rand = mulberry32(seed);
   const recruitRand = mulberry32((((recruitmentSeed ?? (seed + 7919)) >>> 0) || 1));
   const bushes: FoliagePlacement[] = [];
@@ -2437,4 +2532,194 @@ function generatePlainsPlacements(
     footpathStones,
     pondProps,
   };
+}
+
+/**
+ * Populates the expanded outer landscape ring when `activeWorldAreaScale > 1.0` using
+ * sublinear density decay and strict OOM-safe instance ceilings across every foliage layer.
+ * At 1.0x area, returns the exact core placement lists untouched.
+ */
+function applyOuterAreaVistaAndCaps(
+  result: {
+    bushes: FoliagePlacement[];
+    cypresses: CypressPlacement[];
+    smallTrees: SmallTreePlacement[];
+    appleTrees: AppleTreePlacement[];
+    willowTrees: WillowTreePlacement[];
+    sakuraTrees: SakuraTreePlacement[];
+    seasonalFlowers: SeasonalFlowerPlacement[];
+    footpathStones: Vec2[];
+    pondProps: PondPropPlacement[];
+  },
+  seed: number,
+  isSoftwareGl: boolean,
+) {
+  const budget = computeWorldAreaBudget(activeWorldAreaScale, {
+    isHighland: activeTerrainPreset === 'highland',
+    isSoftwareGl,
+  });
+
+  if (activeWorldAreaScale <= 1.02) {
+    return result;
+  }
+
+  const outerRand = mulberry32((((seed ^ 0x9f3b21) >>> 0) + Math.round(activeWorldAreaScale * 97)) || 1);
+  const minX = WORLD_BOUNDS.minX + 8;
+  const maxX = WORLD_BOUNDS.maxX - 8;
+  const minZ = WORLD_BOUNDS.minZ + 10;
+  const maxZ = WORLD_BOUNDS.maxZ - 8;
+
+  // Core 1x exclusion ellipse so outer-ring props fill only the newly revealed territory
+  const isInOuterRing = (x: number, z: number): boolean => {
+    if (x < minX || x > maxX || z < minZ || z > maxZ) return false;
+    // Keep foreground camera entry sightline clean
+    if (z > 16.0 && Math.abs(x) < 16.0) return false;
+    if (isNearPond(x, z, 4.0) || isNearHeroSubject(x, z, 6.0)) return false;
+    const coreNorm = Math.pow(x / 60.0, 2) + Math.pow((z + 24.0) / 52.0, 2);
+    return coreNorm >= 1.0;
+  };
+
+  const sampleOuterPoint = (): Vec2 | null => {
+    for (let attempt = 0; attempt < 24; attempt++) {
+      const x = minX + outerRand() * (maxX - minX);
+      const z = minZ + outerRand() * (maxZ - minZ);
+      if (isInOuterRing(x, z)) return { x, z };
+    }
+    return null;
+  };
+
+  const isPlains = activeTerrainPreset === 'plains';
+  const isHighland = activeTerrainPreset === 'highland';
+
+  // 1. Outer-ring woodland bush masses (slightly larger silhouettes so fewer instances fill vast horizons richly)
+  const bushQuota = Math.min(budget.outerBushesCap, Math.max(0, budget.maxBushes - result.bushes.length));
+  for (let i = 0; i < bushQuota; i++) {
+    const pt = sampleOuterPoint();
+    if (!pt) break;
+    if (isHighland && groundHeightAt(pt.x, pt.z) > 25 && outerRand() < 0.45) continue;
+    const baseRadius = (isPlains ? 2.4 : 2.8) + outerRand() * 2.4;
+    const heightFactor = (isPlains ? 0.60 : 0.72) + outerRand() * 0.34;
+    result.bushes.push({
+      x: pt.x,
+      z: pt.z,
+      scaleX: baseRadius * (0.95 + outerRand() * 0.32),
+      scaleY: baseRadius * heightFactor,
+      scaleZ: baseRadius * (0.88 + outerRand() * 0.28),
+      rotationY: outerRand() * Math.PI * 2,
+      colorIndex: outerRand() < 0.55 ? 5 : 4,
+      variant: Math.floor(outerRand() * 6),
+      isRecruitment: false,
+    });
+  }
+
+  // 2. Outer-ring horizon cypress spires
+  const cypressQuota = Math.min(
+    budget.outerCypressesCap,
+    Math.max(0, budget.maxCypresses - result.cypresses.length),
+  );
+  for (let i = 0; i < cypressQuota; i++) {
+    const pt = sampleOuterPoint();
+    if (!pt) break;
+    result.cypresses.push({
+      x: pt.x,
+      z: pt.z,
+      height: 10.5 + outerRand() * 7.8,
+      radius: 1.18 + outerRand() * 0.62,
+      leanX: (outerRand() - 0.5) * 0.04,
+      leanZ: (outerRand() - 0.5) * 0.04,
+      colorIndex: outerRand() < 0.62 ? 2 : 1,
+      variant: Math.floor(outerRand() * 3),
+      isRecruitment: false,
+    });
+  }
+
+  // 3. Outer-ring broad-crowned deciduous groves
+  const smallTreeQuota = Math.min(
+    budget.outerSmallTreesCap,
+    Math.max(0, budget.maxSmallTrees - result.smallTrees.length),
+  );
+  for (let i = 0; i < smallTreeQuota; i++) {
+    const pt = sampleOuterPoint();
+    if (!pt) break;
+    result.smallTrees.push({
+      x: pt.x,
+      z: pt.z,
+      scale: 1.24 + outerRand() * 0.58,
+      rotationY: outerRand() * Math.PI * 2,
+      colorIndex: outerRand() < 0.55 ? 2 : 3,
+      variant: Math.floor(outerRand() * 3),
+      isRecruitment: false,
+    });
+  }
+
+  // 4. Outer-ring wild apple & sakura accent groves
+  const appleQuota = Math.min(
+    budget.outerAppleTreesCap,
+    Math.max(0, budget.maxAppleTrees - result.appleTrees.length),
+  );
+  for (let i = 0; i < appleQuota; i++) {
+    const pt = sampleOuterPoint();
+    if (!pt) break;
+    result.appleTrees.push({
+      x: pt.x,
+      z: pt.z,
+      scale: 1.12 + outerRand() * 0.36,
+      rotationY: outerRand() * Math.PI * 2,
+      variant: Math.floor(outerRand() * 3),
+      isRecruitment: false,
+    });
+  }
+
+  const sakuraQuota = Math.min(
+    budget.outerSakuraTreesCap,
+    Math.max(0, budget.maxSakuraTrees - result.sakuraTrees.length),
+  );
+  for (let i = 0; i < sakuraQuota; i++) {
+    const pt = sampleOuterPoint();
+    if (!pt) break;
+    result.sakuraTrees.push({
+      x: pt.x,
+      z: pt.z,
+      scale: 1.18 + outerRand() * 0.38,
+      rotationY: outerRand() * Math.PI * 2,
+      variant: Math.floor(outerRand() * 2),
+      isRecruitment: false,
+    });
+  }
+
+  // 5. Outer-ring distant wildflower meadow sweeps (strictly capped)
+  const flowerQuota = Math.min(
+    budget.outerFlowersCap,
+    Math.max(0, budget.maxFlowers - result.seasonalFlowers.length),
+  );
+  const speciesList: SeasonalFlowerSpecies[] = [
+    'springRapeseed',
+    'summerDaisyBell',
+    'autumnCosmos',
+    'winterSnowdrop',
+  ];
+  for (let i = 0; i < flowerQuota; i++) {
+    const pt = sampleOuterPoint();
+    if (!pt) break;
+    result.seasonalFlowers.push({
+      x: pt.x,
+      z: pt.z,
+      scale: 1.25 + outerRand() * 0.65,
+      rotationY: outerRand() * Math.PI * 2,
+      species: speciesList[i % speciesList.length],
+      colorVariant: Math.floor(outerRand() * 3),
+      phenologyOffsetDays: (outerRand() - 0.5) * 18,
+    });
+  }
+
+  // Final hard-ceiling enforcement so no terrain preset can ever exceed OOM safety limits
+  if (result.bushes.length > budget.maxBushes) result.bushes.length = budget.maxBushes;
+  if (result.cypresses.length > budget.maxCypresses) result.cypresses.length = budget.maxCypresses;
+  if (result.smallTrees.length > budget.maxSmallTrees) result.smallTrees.length = budget.maxSmallTrees;
+  if (result.appleTrees.length > budget.maxAppleTrees) result.appleTrees.length = budget.maxAppleTrees;
+  if (result.willowTrees.length > budget.maxWillowTrees) result.willowTrees.length = budget.maxWillowTrees;
+  if (result.sakuraTrees.length > budget.maxSakuraTrees) result.sakuraTrees.length = budget.maxSakuraTrees;
+  if (result.seasonalFlowers.length > budget.maxFlowers) result.seasonalFlowers.length = budget.maxFlowers;
+
+  return result;
 }

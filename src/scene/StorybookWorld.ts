@@ -15,6 +15,7 @@ import {
   ANIMAL_ROAM_BOUNDS,
   isInsideOpenMeadow,
   setActiveTerrainPreset,
+  setActiveWorldAreaScale,
   terrainRockSlopeFactor,
   type AnimalObstacle,
   type AppleTreePlacement,
@@ -29,6 +30,12 @@ import {
   type Vec3,
   type WillowTreePlacement,
 } from './terrainMath';
+import {
+  clampWorldAreaMultiplier,
+  computeWorldAreaBudget,
+  mapConcentratedAxis,
+  type WorldAreaBudget,
+} from './worldScaleLogic';
 import {
   INITIAL_WORLD_DAY,
   MAX_TIMELINE_DAYS,
@@ -541,6 +548,10 @@ export class StorybookWorld {
     rock: Float32Array;
   } | null = null;
   private readonly terrainPreset: TerrainPresetId;
+  private readonly worldAreaScale: number;
+  private readonly areaBudget: WorldAreaBudget;
+  private lastFlowerCullCamX = Number.NaN;
+  private lastFlowerCullCamZ = Number.NaN;
 
   // Dynamic living ecology batches & shared valley wind shader uniforms
   private readonly forestRandomSeed: number;
@@ -734,13 +745,20 @@ export class StorybookWorld {
     onHudChange: (snapshot: WorldHudSnapshot) => void,
     onContextLost?: () => void,
     terrainPreset: TerrainPresetId = 'valley',
+    worldAreaScale = 1.0,
   ) {
     this.terrainPreset = terrainPreset;
+    this.worldAreaScale = clampWorldAreaMultiplier(worldAreaScale);
     setActiveTerrainPreset(terrainPreset);
+    setActiveWorldAreaScale(this.worldAreaScale);
     this.container = container;
     this.onHudChange = onHudChange;
     this.onContextLost = onContextLost;
     this.isSoftwareGl = detectSoftwareWebGL();
+    this.areaBudget = computeWorldAreaBudget(this.worldAreaScale, {
+      isHighland: terrainPreset === 'highland',
+      isSoftwareGl: this.isSoftwareGl,
+    });
     const urlSeed =
       typeof window !== 'undefined'
         ? Number(new URLSearchParams(window.location.search).get('seed'))
@@ -783,11 +801,19 @@ export class StorybookWorld {
     // 2. Scene, Antique Paper Sky & Horizon-Matched Fog
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color('#FAF8EC');
-    this.scene.fog = new THREE.Fog('#F6F6E8', 56, 152);
+    this.scene.fog = new THREE.Fog(
+      '#F6F6E8',
+      56 * this.areaBudget.fogNearScale,
+      152 * this.areaBudget.fogFarScale,
+    );
 
     // 3. Camera framed for the active storybook terrain preset
-    this.camera = new THREE.PerspectiveCamera(44, width / height, 0.25, 240);
-    const initialPreset = getCameraPresetForTerrain('storybook', this.terrainPreset);
+    this.camera = new THREE.PerspectiveCamera(44, width / height, 0.25, this.areaBudget.cameraFar);
+    const initialPreset = getCameraPresetForTerrain(
+      'storybook',
+      this.terrainPreset,
+      this.worldAreaScale,
+    );
     this.camera.position.set(...initialPreset.position);
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
@@ -795,7 +821,7 @@ export class StorybookWorld {
     this.controls.enableDamping = !this.isSoftwareGl;
     this.controls.dampingFactor = 0.06;
     this.controls.minDistance = 3.6;
-    this.controls.maxDistance = 64;
+    this.controls.maxDistance = this.areaBudget.controlsMaxDistance;
     this.controls.minPolarAngle = 0.25;
     this.controls.maxPolarAngle = Math.PI * 0.485;
     this.controls.panSpeed = 0.7;
@@ -1115,7 +1141,7 @@ export class StorybookWorld {
 
   private buildSkyBackdrop(): void {
     // Warm paper-ivory daytime sky or deep indigo moonlit night sky + watercolor sun/moon halo
-    const skyGeo = new THREE.SphereGeometry(180, 28, 18);
+    const skyGeo = new THREE.SphereGeometry(this.areaBudget.skyRadius, 28, 18);
     this.skyUniforms = {
       uTopColor: { value: new THREE.Color('#FCFBF1') },
       uHorizonColor: { value: new THREE.Color('#F3F4E2') },
@@ -1149,7 +1175,7 @@ export class StorybookWorld {
         varying vec3 vWorldPos;
         void main() {
           vec3 dir = normalize(vWorldPos);
-          float h = clamp((vWorldPos.y + 10.0) / 85.0, 0.0, 1.0);
+          float h = clamp((dir.y * 180.0 + 10.0) / 85.0, 0.0, 1.0);
           vec3 col = mix(uHorizonColor, uTopColor, smoothstep(0.0, 0.72, h));
           float sunDot = max(dot(dir, normalize(uSunDir)), 0.0);
 
@@ -1186,13 +1212,13 @@ export class StorybookWorld {
       s = (s * 16807) % 2147483647;
       return (s - 1) / 2147483646;
     };
+    const radius = this.areaBudget.starRadius;
     for (let i = 0; i < starCount; i++) {
       const u = nextRand();
       const v = nextRand();
       const theta = u * Math.PI * 2;
       // Concentrate stars gracefully above the mountain horizon right down to the ridge silhouettes
       const elevRad = 0.05 + Math.pow(v, 0.9) * (Math.PI * 0.48);
-      const radius = 162;
       starPositions[i * 3 + 0] = Math.cos(elevRad) * Math.sin(theta) * radius;
       starPositions[i * 3 + 1] = Math.sin(elevRad) * radius;
       starPositions[i * 3 + 2] = Math.cos(elevRad) * Math.cos(theta) * radius;
@@ -1207,7 +1233,7 @@ export class StorybookWorld {
     starGeo.setAttribute('position', new THREE.BufferAttribute(starPositions, 3));
     starGeo.setAttribute('color', new THREE.BufferAttribute(starColors, 3));
     this.starMat = new THREE.PointsMaterial({
-      size: 2.4,
+      size: 2.4 * (radius / 162),
       map: this.textures.pollenSpriteMap,
       vertexColors: true,
       transparent: true,
@@ -1232,7 +1258,8 @@ export class StorybookWorld {
       uSkyTopColor: { value: new THREE.Color('#121E32') },
       uSkyHorizonColor: { value: new THREE.Color('#253A52') },
     };
-    const moonGeo = new THREE.PlaneGeometry(24, 24);
+    const moonSize = 24 * (this.areaBudget.moonDistance / 150);
+    const moonGeo = new THREE.PlaneGeometry(moonSize, moonSize);
     const moonMat = new THREE.ShaderMaterial({
       transparent: true,
       depthWrite: false,
@@ -1734,15 +1761,21 @@ export class StorybookWorld {
   private buildTerrainMesh(): THREE.Mesh {
     const isHighland = this.terrainPreset === 'highland';
     const isPlains = this.terrainPreset === 'plains';
-    const width = 196;
-    const depth = 166;
-    const segX = isHighland ? 104 : 88;
-    const segZ = isHighland ? 92 : 76;
+    const {
+      terrainWidth: width,
+      terrainDepth: depth,
+      segX,
+      segZ,
+      terrainCenterZ: centerZ,
+      radialConcentration,
+      linearScale,
+    } = this.areaBudget;
+    const halfW = width * 0.5;
+    const halfD = depth * 0.5;
     const geo = new THREE.PlaneGeometry(width, depth, segX, segZ);
     geo.rotateX(-Math.PI / 2);
 
     // Shift terrain center toward -Z so distant hills stretch deep into the horizon
-    const centerZ = -26;
     const pos = geo.attributes.position;
     const colors = new Float32Array(pos.count * 3);
     const valleyW = new Float32Array(pos.count);
@@ -1752,10 +1785,20 @@ export class StorybookWorld {
     const patchW = new Float32Array(pos.count);
     const rockW = new Float32Array(pos.count);
     const snowSuppress = new Float32Array(pos.count);
+    const farStartZ = -42 * (0.76 + 0.24 * linearScale);
+    const farSpan = 36 * linearScale;
 
     for (let i = 0; i < pos.count; i++) {
-      const x = pos.getX(i);
-      const z = pos.getZ(i) + centerZ;
+      const rawX = pos.getX(i);
+      const rawZ = pos.getZ(i);
+      const x =
+        radialConcentration > 1.001
+          ? mapConcentratedAxis(rawX / halfW, radialConcentration) * halfW
+          : rawX;
+      const z =
+        (radialConcentration > 1.001
+          ? mapConcentratedAxis(rawZ / halfD, radialConcentration) * halfD
+          : rawZ) + centerZ;
       const y = groundHeightAt(x, z);
       pos.setXYZ(i, x, y, z);
 
@@ -1783,8 +1826,8 @@ export class StorybookWorld {
           snowSuppress[i] = 1 - THREE.MathUtils.smoothstep(pInfo.normalizedDist, 0.76, 1.05);
         }
       }
-      if (z < -42) {
-        farW[i] = THREE.MathUtils.clamp((-42 - z) / 36, 0, 1) * 0.55;
+      if (z < farStartZ) {
+        farW[i] = THREE.MathUtils.clamp((farStartZ - z) / farSpan, 0, 1) * 0.55;
       }
     }
 
@@ -1901,7 +1944,9 @@ export class StorybookWorld {
       seasonalFlowers,
       footpathStones,
       pondProps,
-    } = generateLandscapePlacements(202604, this.forestRandomSeed);
+    } = generateLandscapePlacements(202604, this.forestRandomSeed, {
+      isSoftwareGl: this.isSoftwareGl,
+    });
     const {
       bushSpecs,
       cypressSpecs,
@@ -1922,56 +1967,58 @@ export class StorybookWorld {
     this.loneTreeSpec = loneTreeSpec;
 
     // Collect valley-wide tree & bush obstacles + treetop perches for roaming woodland animals, sparrows & owls
+    // Strictly cap obstacle array size & filter to animal roam reach so expanded 4x worlds never bloat collision checks.
     this.animalObstacles.length = 0;
     this.sparrowPerches.length = 0;
     this.owlPerches.length = 0;
-    this.animalObstacles.push({
-      x: HERO_LANDMARKS.loneTree.x,
-      z: HERO_LANDMARKS.loneTree.z,
-      radius: 1.55,
-    });
+    const maxObstacles = this.areaBudget.maxObstacles;
+    const pushObstacle = (x: number, z: number, radius: number) => {
+      if (this.animalObstacles.length >= maxObstacles) return;
+      if (
+        x < ANIMAL_ROAM_BOUNDS.minX - 6 ||
+        x > ANIMAL_ROAM_BOUNDS.maxX + 6 ||
+        z < ANIMAL_ROAM_BOUNDS.minZ - 6 ||
+        z > ANIMAL_ROAM_BOUNDS.maxZ + 6
+      ) {
+        return;
+      }
+      this.animalObstacles.push({ x, z, radius });
+    };
+    pushObstacle(HERO_LANDMARKS.loneTree.x, HERO_LANDMARKS.loneTree.z, 1.55);
     for (let i = 0; i < appleTrees.length; i++) {
       const a = appleTrees[i];
       if (!a.isRecruitment) {
-        this.animalObstacles.push({ x: a.x, z: a.z, radius: 1.15 });
+        pushObstacle(a.x, a.z, 1.15);
       }
     }
     for (let i = 0; i < willowTrees.length; i++) {
       const w = willowTrees[i];
       if (!w.isRecruitment) {
-        this.animalObstacles.push({ x: w.x, z: w.z, radius: 1.18 });
+        pushObstacle(w.x, w.z, 1.18);
       }
     }
     for (let i = 0; i < sakuraTrees.length; i++) {
       const k = sakuraTrees[i];
       if (!k.isRecruitment) {
-        this.animalObstacles.push({ x: k.x, z: k.z, radius: 1.15 });
+        pushObstacle(k.x, k.z, 1.15);
       }
     }
     for (let i = 0; i < smallTrees.length; i++) {
       const t = smallTrees[i];
       if (!t.isRecruitment) {
-        this.animalObstacles.push({ x: t.x, z: t.z, radius: 0.95 });
+        pushObstacle(t.x, t.z, 0.95);
       }
     }
     for (let i = 0; i < cypresses.length; i++) {
       const c = cypresses[i];
       if (!c.isRecruitment) {
-        this.animalObstacles.push({
-          x: c.x,
-          z: c.z,
-          radius: Math.max(0.85, Math.min(1.45, c.radius * 0.85)),
-        });
+        pushObstacle(c.x, c.z, Math.max(0.85, Math.min(1.45, c.radius * 0.85)));
       }
     }
     for (let i = 0; i < bushes.length; i++) {
       const b = bushes[i];
       if (!b.isRecruitment) {
-        this.animalObstacles.push({
-          x: b.x,
-          z: b.z,
-          radius: Math.min(1.35, Math.max(0.68, b.scaleX * 0.36)),
-        });
+        pushObstacle(b.x, b.z, Math.min(1.35, Math.max(0.68, b.scaleX * 0.36)));
       }
     }
 
@@ -4253,13 +4300,25 @@ export class StorybookWorld {
       }
     }
 
-    // 3G. Seasonal Meadow Wildflowers (4 natural seasonal bloom waves across the valley)
+    // 3G. Seasonal Meadow Wildflowers (4 natural seasonal bloom waves across the valley + distance culling on expanded areas)
+    const cullFlowers = this.worldAreaScale > 1.05;
+    const flowerCullDistSq = this.areaBudget.flowerCullRadius * this.areaBudget.flowerCullRadius;
+    const camX = this.camera.position.x;
+    const camZ = this.camera.position.z;
+    this.lastFlowerCullCamX = camX;
+    this.lastFlowerCullCamZ = camZ;
+
     for (const batch of this.seasonalFlowerBatches) {
       const { species, mesh, items } = batch;
       let active = 0;
       for (let i = 0; i < items.length; i++) {
         const item = items[i];
         const p = item.placement;
+        if (cullFlowers) {
+          const dx = p.x - camX;
+          const dz = p.z - camZ;
+          if (dx * dx + dz * dz > flowerCullDistSq) continue;
+        }
         const fst = evaluateSeasonalFlowerState(species, day, p.phenologyOffsetDays);
         if (!fst.visible || fst.scale <= 0.04) continue;
 
@@ -5034,8 +5093,8 @@ export class StorybookWorld {
     const rainDelta = this.weather === 'rain' ? this.rainIntensity - 1.0 : 0;
     const snowDelta = this.weather === 'snow' ? this.snowIntensity - 1.0 : 0;
     const precipDim = Math.max(0, rainDelta) * 0.16 + Math.max(0, snowDelta) * 0.10;
-    const fogNearScale = 1 - rainDelta * 0.13 - snowDelta * 0.15;
-    const fogFarScale = 1 - rainDelta * 0.18 - snowDelta * 0.20;
+    const fogNearScale = (1 - rainDelta * 0.13 - snowDelta * 0.15) * this.areaBudget.fogNearScale;
+    const fogFarScale = (1 - rainDelta * 0.18 - snowDelta * 0.20) * this.areaBudget.fogFarScale;
     const effectiveFogNear = Math.max(18, atmo.fogNear * fogNearScale);
     const effectiveFogFar = Math.max(effectiveFogNear + 32, atmo.fogFar * fogFarScale);
 
@@ -5079,7 +5138,7 @@ export class StorybookWorld {
     if (this.moonDiscMesh && this.moonUniforms) {
       this.moonDiscMesh.visible = isNight;
       if (isNight) {
-        const moonDist = 150;
+        const moonDist = this.areaBudget.moonDistance;
         this.moonDiscMesh.position.set(
           atmo.direction.x * moonDist,
           atmo.direction.y * moonDist,
@@ -5341,7 +5400,7 @@ export class StorybookWorld {
       return;
     }
     this.animalFollowTarget = null;
-    const preset = getCameraPresetForTerrain(presetId, this.terrainPreset);
+    const preset = getCameraPresetForTerrain(presetId, this.terrainPreset, this.worldAreaScale);
     _targetPos.set(...preset.position);
     _targetLook.set(...preset.target);
     this.cameraTransitionActive = true;
@@ -5686,6 +5745,12 @@ export class StorybookWorld {
         this.worldDay = this.worldDay % MAX_TIMELINE_DAYS;
       }
       this.updateEcologyVisuals(false);
+    } else if (this.worldAreaScale > 1.05 && this.seasonalFlowerBatches.length > 0) {
+      const cdx = this.camera.position.x - this.lastFlowerCullCamX;
+      const cdz = this.camera.position.z - this.lastFlowerCullCamZ;
+      if (Number.isNaN(cdx) || cdx * cdx + cdz * cdz > 196) {
+        this.updateEcologyVisuals(true);
+      }
     }
 
     // Advance & prune wind gusts
@@ -6346,10 +6411,14 @@ export class StorybookWorld {
     this.textures.dispose();
     this.audio.dispose();
 
+    const disposedGeometries = new Set<THREE.BufferGeometry>();
     const disposedMaterials = new Set<THREE.Material>();
     this.scene.traverse((obj) => {
       const mesh = obj as THREE.Mesh;
-      if (mesh.geometry) mesh.geometry.dispose();
+      if (mesh.geometry && !disposedGeometries.has(mesh.geometry)) {
+        disposedGeometries.add(mesh.geometry);
+        mesh.geometry.dispose();
+      }
       if (mesh.material) {
         if (Array.isArray(mesh.material)) {
           mesh.material.forEach((m) => {
@@ -6369,9 +6438,26 @@ export class StorybookWorld {
       }
     });
 
+    // Release large typed arrays, batch arrays, and Cannon-es physics bodies so repeated area/terrain rebuilds never leak RAM
+    this.terrainVertexWeights = null;
+    this.evergreenBushBatches.length = 0;
+    this.deciduousWoodlandBatches.length = 0;
+    this.cypressBatches.length = 0;
+    this.smallEvergreenBatches.length = 0;
+    this.smallDeciduousBatches.length = 0;
+    this.appleTreeBatches.length = 0;
+    this.willowTreeBatches.length = 0;
+    this.sakuraTreeBatches.length = 0;
+    this.seasonalFlowerBatches.length = 0;
+    this.animalObstacles.length = 0;
+    while (this.physicsWorld.bodies.length > 0) {
+      this.physicsWorld.removeBody(this.physicsWorld.bodies[0]);
+    }
+
     if (this.scene.environment) {
       this.scene.environment.dispose();
     }
+    this.renderer.renderLists.dispose();
     this.renderer.dispose();
     if (this.renderer.domElement.parentNode === this.container) {
       this.container.removeChild(this.renderer.domElement);
