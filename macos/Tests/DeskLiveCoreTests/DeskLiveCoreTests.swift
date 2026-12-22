@@ -371,7 +371,7 @@ final class DeskLiveCoreTests: XCTestCase {
             audioEnabled: true,
             audioVolume: -0.5
         )
-        XCTAssertEqual(low.cameraPitchDeg, 35.0, accuracy: 0.0001)
+        XCTAssertEqual(low.cameraPitchDeg, 15.0, accuracy: 0.0001)
         XCTAssertEqual(low.cameraYawDeg, 0.0, accuracy: 0.0001)
         XCTAssertEqual(low.cameraZoom, 0.65, accuracy: 0.0001)
         XCTAssertEqual(low.worldAreaScale, 1.0, accuracy: 0.0001)
@@ -381,7 +381,7 @@ final class DeskLiveCoreTests: XCTestCase {
         let high = DesktopSettingsPayload(
             cameraPitchDeg: 120,
             cameraYawDeg: 720,
-            cameraZoom: 3.5,
+            cameraZoom: 6.5,
             terrainPreset: .plains,
             autoTerrainPreset: true,
             worldAreaScale: 9.0,
@@ -392,7 +392,7 @@ final class DeskLiveCoreTests: XCTestCase {
         )
         XCTAssertEqual(high.cameraPitchDeg, 85.0, accuracy: 0.0001)
         XCTAssertEqual(high.cameraYawDeg, 360.0, accuracy: 0.0001)
-        XCTAssertEqual(high.cameraZoom, 1.65, accuracy: 0.0001)
+        XCTAssertEqual(high.cameraZoom, 4.0, accuracy: 0.0001)
         XCTAssertEqual(high.worldAreaScale, 4.0, accuracy: 0.0001)
         XCTAssertEqual(high.audioVolume, 1.0, accuracy: 0.0001)
 
@@ -401,13 +401,24 @@ final class DeskLiveCoreTests: XCTestCase {
             cameraPitchDeg: .nan,
             cameraYawDeg: .infinity,
             cameraZoom: -.infinity,
+            viewpointX: .nan,
+            viewpointZ: .infinity,
             worldAreaScale: .nan,
             audioVolume: .infinity
         )
         XCTAssertEqual(nonFinite.cameraPitchDeg, 62.0, accuracy: 0.0001)
         XCTAssertEqual(nonFinite.cameraYawDeg, 0.0, accuracy: 0.0001)
         XCTAssertEqual(nonFinite.cameraZoom, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(nonFinite.cameraViewMode, .parallel)
+        XCTAssertEqual(nonFinite.viewpointX, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(nonFinite.viewpointZ, 0.0, accuracy: 0.0001)
         XCTAssertEqual(nonFinite.worldAreaScale, 1.0, accuracy: 0.0001)
+
+        // Viewpoint offsets clamp cleanly to [-140, 140]
+        let clampedVP = DesktopSettingsPayload(cameraViewMode: .single, viewpointX: -220, viewpointZ: 220)
+        XCTAssertEqual(clampedVP.cameraViewMode, .single)
+        XCTAssertEqual(clampedVP.viewpointX, -140.0, accuracy: 0.0001)
+        XCTAssertEqual(clampedVP.viewpointZ, 140.0, accuracy: 0.0001)
         XCTAssertEqual(nonFinite.audioVolume, 0.72, accuracy: 0.0001)
     }
 
@@ -420,21 +431,30 @@ final class DeskLiveCoreTests: XCTestCase {
             terrainPreset: .highland,
             autoTerrainPreset: false,
             worldAreaScale: 2.5,
+            powerProfile: .eco,
             avoidanceEnabled: true,
             debugOverlay: true,
             audioEnabled: true,
             audioVolume: 0.55
         )
         let merged = base.merging(patch)
+        XCTAssertEqual(merged.powerProfile, .eco)
         let data = try JSONEncoder().encode(merged)
         let decoded = try JSONDecoder().decode(DesktopSettingsPayload.self, from: data)
         XCTAssertEqual(decoded, merged)
 
+        // Parsing patch dictionary supports all power profiles and ignores unknown values
+        let parsedUltra = DesktopSettingsPatch.parse(dictionary: ["powerProfile": "ultraEco"])
+        XCTAssertEqual(parsedUltra.powerProfile, .ultraEco)
+        let parsedInvalid = DesktopSettingsPatch.parse(dictionary: ["powerProfile": "turbo"])
+        XCTAssertNil(parsedInvalid.powerProfile)
+
         // Decoding partial + out-of-range JSON fills missing fields with defaults and clamps out-of-range fields
         let partialJSON = #"{"cameraPitchDeg": 12, "worldAreaScale": 8.0, "audioEnabled": true}"#
         let partialDecoded = try JSONDecoder().decode(DesktopSettingsPayload.self, from: Data(partialJSON.utf8))
-        XCTAssertEqual(partialDecoded.cameraPitchDeg, 35.0, accuracy: 0.0001)
+        XCTAssertEqual(partialDecoded.cameraPitchDeg, 15.0, accuracy: 0.0001)
         XCTAssertEqual(partialDecoded.worldAreaScale, 4.0, accuracy: 0.0001)
+        XCTAssertEqual(partialDecoded.powerProfile, .balanced)
         XCTAssertTrue(partialDecoded.audioEnabled)
         XCTAssertEqual(partialDecoded.cameraYawDeg, 0.0, accuracy: 0.0001)
         XCTAssertEqual(partialDecoded.terrainPreset, .valley)
@@ -660,5 +680,234 @@ final class DeskLiveCoreTests: XCTestCase {
 
         // Path traversal attempt -> notFound
         XCTAssertEqual(LocalAssetResolver.resolveAsset(urlPath: "/../../etc/passwd", in: root), .notFound)
+    }
+
+    // MARK: - DS_Store Icon Coordinates & Localized Widget Detection
+
+    func testParseDSStoreIconLocationsHandlesUnicodeAndRejectsInvalidData() {
+        func appendUInt32BE(_ value: UInt32, to bytes: inout [UInt8]) {
+            bytes.append(UInt8((value >> 24) & 0xFF))
+            bytes.append(UInt8((value >> 16) & 0xFF))
+            bytes.append(UInt8((value >> 8) & 0xFF))
+            bytes.append(UInt8(value & 0xFF))
+        }
+
+        func appendIlocRecord(name: String, x: UInt32, y: UInt32, to bytes: inout [UInt8]) {
+            let utf16Units = Array(name.utf16)
+            appendUInt32BE(UInt32(utf16Units.count), to: &bytes)
+            for unit in utf16Units {
+                bytes.append(UInt8((unit >> 8) & 0xFF))
+                bytes.append(UInt8(unit & 0xFF))
+            }
+            bytes.append(contentsOf: Array("Ilocblob".utf8))
+            appendUInt32BE(16, to: &bytes)
+            appendUInt32BE(x, to: &bytes)
+            appendUInt32BE(y, to: &bytes)
+            appendUInt32BE(0, to: &bytes)
+            appendUInt32BE(0, to: &bytes)
+        }
+
+        var raw: [UInt8] = [0x00, 0x00, 0x00, 0x01, 0x42, 0x75, 0x64, 0x31, 0x00, 0x00]
+        appendIlocRecord(name: "飞牛同步", x: 78, y: 64, to: &raw)
+        appendIlocRecord(name: "notes.md", x: 622, y: 218, to: &raw)
+        appendIlocRecord(name: "too_far.bin", x: 99_999, y: 200, to: &raw)
+
+        let parsed = ObstacleGeometry.parseDSStoreIconLocations(data: Data(raw))
+        XCTAssertEqual(parsed.count, 2)
+        XCTAssertEqual(parsed["飞牛同步"]?.x, 78)
+        XCTAssertEqual(parsed["飞牛同步"]?.y, 64)
+        XCTAssertEqual(parsed["notes.md"]?.x, 622)
+        XCTAssertEqual(parsed["notes.md"]?.y, 218)
+        XCTAssertNil(parsed["too_far.bin"])
+
+        // Invalid header or truncated data returns empty dictionary
+        XCTAssertTrue(ObstacleGeometry.parseDSStoreIconLocations(data: Data("not-a-ds-store".utf8)).isEmpty)
+        XCTAssertTrue(ObstacleGeometry.parseDSStoreIconLocations(data: Data([0x00, 0x01, 0x02])).isEmpty)
+    }
+
+    func testEstimateDesktopIconObstaclesUsesDSStoreAndViewSettings() {
+        let items: [DesktopDirectoryItem] = [
+            DesktopDirectoryItem(name: "LeftPinned.txt", isDirectory: false),
+            DesktopDirectoryItem(name: "GridFallback", isDirectory: true)
+        ]
+        let dsPositions: [String: DSStoreIconPosition] = [
+            "LeftPinned.txt": DSStoreIconPosition(x: 80, y: 80)
+        ]
+        let settings = FinderDesktopViewSettings(
+            iconSize: 48,
+            gridSpacing: 54,
+            textSize: 16,
+            labelOnBottom: true
+        )
+
+        let obstacles = ObstacleGeometry.estimateDesktopIconObstacles(
+            items: items,
+            screenWidth: 1920,
+            screenHeight: 1080,
+            menuBarHeight: 30,
+            dockBottomInset: 90,
+            dsStorePositions: dsPositions,
+            viewSettings: settings
+        )
+
+        XCTAssertEqual(obstacles.count, 2)
+        let leftItem = obstacles.first { $0.label == "LeftPinned.txt" }
+        let gridItem = obstacles.first { $0.label == "GridFallback" }
+        XCTAssertNotNil(leftItem)
+        XCTAssertNotNil(gridItem)
+        XCTAssertTrue(leftItem!.id.hasPrefix("dsstore-desktop-"))
+        XCTAssertLessThan(leftItem!.x, 0.15, "DS_Store icon pinned near top-left should remain on the left side")
+        XCTAssertGreaterThan(gridItem!.x, 0.85, "Unpositioned item should fall back to top-right grid")
+    }
+
+    func testIsDesktopWidgetWindowSupportsLocalizedChineseOwners() {
+        let screen = ScreenRect(x: 0, y: 0, width: 1920, height: 1080)
+        let widgetBounds = ScreenRect(x: 32, y: 48, width: 320, height: 180)
+
+        XCTAssertTrue(ObstacleGeometry.isDesktopWidgetWindow(
+            ownerName: "通知中心",
+            windowName: "",
+            ownerPID: 806,
+            currentPID: 999,
+            windowNumber: 201,
+            ownWindowNumbers: [],
+            layer: -2147483623,
+            alpha: 1.0,
+            bounds: widgetBounds,
+            screenQuartzFrame: screen
+        ))
+
+        for ignored in ["访达", "程序坞", "墙纸", "控制中心", "WindowManager"] {
+            XCTAssertFalse(
+                ObstacleGeometry.isDesktopWidgetWindow(
+                    ownerName: ignored,
+                    windowName: "",
+                    ownerPID: 400,
+                    currentPID: 999,
+                    windowNumber: 202,
+                    ownWindowNumbers: [],
+                    layer: -2147483622,
+                    alpha: 1.0,
+                    bounds: widgetBounds,
+                    screenQuartzFrame: screen
+                ),
+                "\(ignored) should never be classified as a desktop widget"
+            )
+        }
+    }
+
+    func testParseFinderDesktopItemsJSONAndMultiScreenNormalization() {
+        let json = """
+        [
+          { "name": "Data2", "cls": "disk", "pos": { "x": 1841, "y": 346 } },
+          { "name": "飞牛同步", "cls": "folder", "pos": { "x": 1691, "y": 58 } },
+          { "name": "tqclient.sh", "cls": "documentFile", "pos": { "x": 3611, "y": 1018 } },
+          { "name": "bad", "cls": "documentFile", "pos": { "x": 99999, "y": 10 } }
+        ]
+        """
+        let items = ObstacleGeometry.parseFinderDesktopItemsJSON(Data(json.utf8))
+        XCTAssertEqual(items.count, 3)
+        XCTAssertEqual(ObstacleGeometry.classifyFinderItemKind(itemClass: items[0].itemClass), .folder)
+        XCTAssertEqual(ObstacleGeometry.classifyFinderItemKind(itemClass: items[1].itemClass), .folder)
+        XCTAssertEqual(ObstacleGeometry.classifyFinderItemKind(itemClass: items[2].itemClass), .file)
+
+        let settings = FinderDesktopViewSettings(iconSize: 44, gridSpacing: 54, textSize: 16, labelOnBottom: true)
+        let primaryQuartz = ScreenRect(x: 0, y: 0, width: 1920, height: 1080)
+        // Secondary display: Cocoa (1920, -240, 1920, 1080) -> Quartz (1920, 240, 1920, 1080)
+        let secondaryQuartz = ObstacleGeometry.cocoaScreenToQuartzRect(
+            ScreenRect(x: 1920, y: -240, width: 1920, height: 1080),
+            primaryScreenHeight: 1080
+        )
+        XCTAssertEqual(secondaryQuartz.y, 240)
+
+        // Primary item: Data2 at (1841, 346)
+        let data2Rect = ObstacleGeometry.rectForFinderDesktopItem(items[0], viewSettings: settings)
+        let data2Primary = ObstacleGeometry.normalizeQuartzRect(data2Rect, in: primaryQuartz)
+        XCTAssertNotNil(data2Primary)
+        XCTAssertGreaterThan(data2Primary!.x, 0.90)
+        XCTAssertGreaterThan(data2Primary!.y, 0.25)
+        XCTAssertLessThan(data2Primary!.y, 0.35)
+        XCTAssertNil(ObstacleGeometry.normalizeQuartzRect(data2Rect, in: secondaryQuartz))
+
+        // Secondary item: tqclient.sh at (3611, 1018)
+        let tqRect = ObstacleGeometry.rectForFinderDesktopItem(items[2], viewSettings: settings)
+        XCTAssertNil(ObstacleGeometry.normalizeQuartzRect(tqRect, in: primaryQuartz))
+        let tqSecondary = ObstacleGeometry.normalizeQuartzRect(tqRect, in: secondaryQuartz)
+        XCTAssertNotNil(tqSecondary)
+        // Local x on secondary: (3611 - 1920) / 1920 ≈ 0.881
+        XCTAssertGreaterThan(tqSecondary!.x, 0.82)
+        XCTAssertLessThan(tqSecondary!.x, 0.92)
+        // Local y on secondary: (1018 - 240) / 1080 ≈ 0.720
+        XCTAssertGreaterThan(tqSecondary!.y, 0.65)
+        XCTAssertLessThan(tqSecondary!.y, 0.75)
+
+        // Long CJK name wraps to 2 lines
+        let longItem = FinderDesktopItem(
+            name: "终端应用算力底座_产品设计说明书_V1.1_补充应用监控与运维.md",
+            itemClass: "documentFile",
+            x: 1000,
+            y: 500
+        )
+        let longRect = ObstacleGeometry.rectForFinderDesktopItem(longItem, viewSettings: settings)
+        XCTAssertGreaterThan(longRect.height, data2Rect.height)
+    }
+
+    func testComputeUnifiedDesktopSpanAndEcosystemSyncCoding() throws {
+        // Staggered dual display: primary (0,0,1920,1080) + secondary (1920,240,1920,1080)
+        let primary = (screenKey: "display-1", isPrimary: true, quartzFrame: ScreenRect(x: 0, y: 0, width: 1920, height: 1080))
+        let secondary = (screenKey: "display-2", isPrimary: false, quartzFrame: ScreenRect(x: 1920, y: 240, width: 1920, height: 1080))
+
+        let span = ObstacleGeometry.computeUnifiedDesktopSpan(screens: [primary, secondary])
+        XCTAssertEqual(span.fullRect.x, 0)
+        XCTAssertEqual(span.fullRect.y, 0)
+        XCTAssertEqual(span.fullRect.width, 3840)
+        XCTAssertEqual(span.fullRect.height, 1320)
+
+        let pSlice = try XCTUnwrap(span.slices["display-1"])
+        XCTAssertTrue(pSlice.isPrimary)
+        XCTAssertEqual(pSlice.screenCount, 2)
+        XCTAssertEqual(pSlice.offsetX, 0)
+        XCTAssertEqual(pSlice.offsetY, 0)
+        XCTAssertEqual(pSlice.fullWidth, 3840)
+        XCTAssertEqual(pSlice.fullHeight, 1320)
+
+        let sSlice = try XCTUnwrap(span.slices["display-2"])
+        XCTAssertFalse(sSlice.isPrimary)
+        XCTAssertEqual(sSlice.screenCount, 2)
+        XCTAssertEqual(sSlice.offsetX, 1920)
+        XCTAssertEqual(sSlice.offsetY, 240)
+        XCTAssertEqual(sSlice.width, 1920)
+        XCTAssertEqual(sSlice.height, 1080)
+        XCTAssertEqual(pSlice.allScreens?.count, 2)
+        XCTAssertEqual(sSlice.allScreens?.count, 2)
+        XCTAssertEqual(pSlice.allScreens?[1].offsetX, 1920)
+        XCTAssertEqual(pSlice.allScreens?[1].offsetY, 240)
+
+        // Encode HostToWebMessage.desktopViewport
+        let vpJSON = try HostToWebMessage.desktopViewport(sSlice).encodedJSONString()
+        XCTAssertTrue(vpJSON.contains("\"type\":\"desktop-viewport\""))
+        XCTAssertTrue(vpJSON.contains("\"screenKey\":\"display-2\""))
+
+        // Encode & parse ecosystemSync round-trip (Host <-> Web)
+        let pose = SyncedAnimalPose(x: 1.5, y: 6.2, z: -3.4, yaw: 0.75, activity: "walk", gaitPhase: 2.1, targetX: 4.0, targetY: 6.2, targetZ: -1.0, perchId: "p-1")
+        let snapshot = EcosystemSyncSnapshot(
+            elapsed: 12.5,
+            worldDay: 354.0,
+            windPhase: 8.2,
+            snowDepth: 0.15,
+            pondWaterDelta: 0.02,
+            pondOverflow: 0.0,
+            fox: pose,
+            deer: pose,
+            rabbits: [pose],
+            sparrows: [pose],
+            owls: [pose],
+            hedgehogs: [pose]
+        )
+
+        let ecoHostJSON = try HostToWebMessage.ecosystemSync(snapshot).encodedJSONString()
+        XCTAssertTrue(ecoHostJSON.contains("\"type\":\"ecosystem-sync\""))
+        let parsed = WebToHostMessage.parse(body: ecoHostJSON)
+        XCTAssertEqual(parsed, .ecosystemSync(snapshot))
     }
 }

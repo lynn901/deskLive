@@ -124,6 +124,13 @@ if command -v plutil >/dev/null 2>&1; then
   plutil -lint "${CONTENTS_DIR}/Info.plist" >/dev/null
 fi
 
+# Copy app icon if present
+APP_ICON_SRC="${MACOS_DIR}/Resources/AppIcon.icns"
+if [[ -f "${APP_ICON_SRC}" ]]; then
+  echo "==> [DeskLive] Embedding app icon ${APP_ICON_SRC}"
+  cp "${APP_ICON_SRC}" "${RESOURCES_DIR}/AppIcon.icns"
+fi
+
 # Create PkgInfo
 printf 'APPL????' > "${CONTENTS_DIR}/PkgInfo"
 

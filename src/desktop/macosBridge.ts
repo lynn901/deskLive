@@ -1,7 +1,11 @@
 import type { DesktopObstaclesPayload } from '../scene/desktopAvoidanceLogic';
 import type { RealWeatherObservation } from '../scene/realEnvLogic';
 import type { TerrainPresetId } from '../scene/terrainMath';
-import { clampWorldAreaMultiplier } from '../scene/worldScaleLogic';
+import {
+  clampWorldAreaMultiplier,
+  sanitizePowerProfile,
+  type PowerProfile,
+} from '../scene/worldScaleLogic';
 
 /**
  * macOS native host <-> Web bridge (Bridge Contract v2).
@@ -28,6 +32,7 @@ import { clampWorldAreaMultiplier } from '../scene/worldScaleLogic';
 
 export type DesktopSurface = 'wallpaper' | 'menubar';
 export type AppSurfaceMode = DesktopSurface | 'browser';
+export type CameraViewMode = 'parallel' | 'single';
 
 export interface MacOSHostMetadata {
   platform: 'macos';
@@ -58,18 +63,26 @@ export interface DesktopEnvPayload {
 }
 
 export interface DesktopSettingsPayload {
-  /** Top-down pitch angle in degrees (35..85, default 62). */
+  /** Top-down pitch angle in degrees (15..85, default 62). */
   cameraPitchDeg: number;
   /** Horizontal orbit yaw angle in degrees (0..360, default 0). */
   cameraYawDeg: number;
-  /** Top-down view distance scale multiplier (0.65..1.65, default 1.0). */
+  /** Top-down view distance scale multiplier (0.65..4.0, default 1.0). */
   cameraZoom: number;
+  /** Multi-display camera mode: 'parallel' (parallel viewpoints per display) or 'single' (single panoramic frustum). */
+  cameraViewMode: CameraViewMode;
+  /** World-space horizontal viewpoint offset X (-60..60, default 0). */
+  viewpointX: number;
+  /** World-space horizontal viewpoint offset Z (-60..60, default 0). */
+  viewpointZ: number;
   /** Active terrain preset ('valley' | 'highland' | 'plains'). */
   terrainPreset: TerrainPresetId;
   /** Automatically select terrain preset from live geography/elevation. */
   autoTerrainPreset: boolean;
   /** World area scale multiplier (1.0..4.0, default 1.0). */
   worldAreaScale: number;
+  /** Render power/performance tier ('balanced' | 'eco' | 'ultraEco', default 'balanced'). */
+  powerProfile: PowerProfile;
   /** Enable real-time forest tree & animal avoidance of desktop icons/widgets. */
   avoidanceEnabled: boolean;
   /** Render desktop obstacle debug wireframe overlay. */
@@ -81,12 +94,14 @@ export interface DesktopSettingsPayload {
 }
 
 export const DESKTOP_SETTINGS_LIMITS = {
-  cameraPitchMin: 35,
+  cameraPitchMin: 15,
   cameraPitchMax: 85,
   cameraYawMin: 0,
   cameraYawMax: 360,
   cameraZoomMin: 0.65,
-  cameraZoomMax: 1.65,
+  cameraZoomMax: 4.0,
+  viewpointMin: -140,
+  viewpointMax: 140,
   worldAreaMin: 1.0,
   worldAreaMax: 4.0,
   audioVolumeMin: 0,
@@ -97,19 +112,75 @@ export const DEFAULT_DESKTOP_SETTINGS: DesktopSettingsPayload = {
   cameraPitchDeg: 62,
   cameraYawDeg: 0,
   cameraZoom: 1.0,
+  cameraViewMode: 'parallel',
+  viewpointX: 0,
+  viewpointZ: 0,
   terrainPreset: 'valley',
   autoTerrainPreset: true,
   worldAreaScale: 1.0,
+  powerProfile: 'balanced',
   avoidanceEnabled: true,
   debugOverlay: false,
   audioEnabled: false,
   audioVolume: 0.72,
 };
 
+export interface DesktopScreenSliceInfo {
+  screenKey: string;
+  isPrimary: boolean;
+  offsetX: number;
+  offsetY: number;
+  width: number;
+  height: number;
+}
+
+export interface DesktopViewportSlicePayload {
+  screenKey: string;
+  isPrimary: boolean;
+  screenCount: number;
+  fullWidth: number;
+  fullHeight: number;
+  offsetX: number;
+  offsetY: number;
+  width: number;
+  height: number;
+  allScreens?: DesktopScreenSliceInfo[];
+}
+
+export interface SyncedAnimalPose {
+  x: number;
+  y?: number;
+  z: number;
+  yaw: number;
+  activity: string;
+  gaitPhase: number;
+  targetX?: number;
+  targetY?: number;
+  targetZ?: number;
+  perchId?: string | null;
+}
+
+export interface EcosystemSyncSnapshot {
+  elapsed: number;
+  worldDay: number;
+  windPhase: number;
+  snowDepth: number;
+  pondWaterDelta: number;
+  pondOverflow: number;
+  fox: SyncedAnimalPose;
+  deer: SyncedAnimalPose;
+  rabbits: SyncedAnimalPose[];
+  sparrows: SyncedAnimalPose[];
+  owls: SyncedAnimalPose[];
+  hedgehogs: SyncedAnimalPose[];
+}
+
 export type HostToWebMessage =
   | { type: 'desktop-obstacles'; payload: DesktopObstaclesPayload }
   | { type: 'desktop-env'; payload: DesktopEnvPayload }
-  | { type: 'desktop-settings'; payload: DesktopSettingsPayload };
+  | { type: 'desktop-settings'; payload: DesktopSettingsPayload }
+  | { type: 'desktop-viewport'; payload: DesktopViewportSlicePayload }
+  | { type: 'ecosystem-sync'; payload: EcosystemSyncSnapshot };
 
 export type WebToHostMessage =
   | { type: 'ready'; payload?: { surface?: DesktopSurface } }
@@ -139,7 +210,8 @@ export type WebToHostMessage =
       };
     }
   | { type: 'open-env-folder' }
-  | { type: 'quit-app' };
+  | { type: 'quit-app' }
+  | { type: 'ecosystem-sync'; payload: EcosystemSyncSnapshot };
 
 export type HostMessageListener = (message: HostToWebMessage) => void;
 
@@ -245,13 +317,46 @@ export function sanitizeDesktopSettings(
       ) * 100,
     ) / 100;
 
+  const cameraViewMode: CameraViewMode =
+    input.cameraViewMode === 'single'
+      ? 'single'
+      : input.cameraViewMode === 'parallel'
+        ? 'parallel'
+        : base.cameraViewMode;
+
+  const viewpointX =
+    Math.round(
+      clampFinite(
+        input.viewpointX,
+        DESKTOP_SETTINGS_LIMITS.viewpointMin,
+        DESKTOP_SETTINGS_LIMITS.viewpointMax,
+        base.viewpointX,
+      ) * 10,
+    ) / 10;
+
+  const viewpointZ =
+    Math.round(
+      clampFinite(
+        input.viewpointZ,
+        DESKTOP_SETTINGS_LIMITS.viewpointMin,
+        DESKTOP_SETTINGS_LIMITS.viewpointMax,
+        base.viewpointZ,
+      ) * 10,
+    ) / 10;
+
+  const powerProfile = sanitizePowerProfile(input.powerProfile, base.powerProfile);
+
   return {
     cameraPitchDeg,
     cameraYawDeg,
     cameraZoom,
+    cameraViewMode,
+    viewpointX,
+    viewpointZ,
     terrainPreset,
     autoTerrainPreset,
     worldAreaScale,
+    powerProfile,
     avoidanceEnabled,
     debugOverlay,
     audioEnabled,
@@ -373,6 +478,66 @@ export function parseHostToWebMessage(raw: unknown): HostToWebMessage | null {
     };
   }
 
+  if (obj.type === 'desktop-viewport') {
+    const vp = obj.payload as Partial<DesktopViewportSlicePayload>;
+    if (
+      typeof vp.screenKey !== 'string' ||
+      typeof vp.isPrimary !== 'boolean' ||
+      typeof vp.screenCount !== 'number' ||
+      typeof vp.fullWidth !== 'number' ||
+      typeof vp.fullHeight !== 'number' ||
+      typeof vp.offsetX !== 'number' ||
+      typeof vp.offsetY !== 'number' ||
+      typeof vp.width !== 'number' ||
+      typeof vp.height !== 'number' ||
+      !Number.isFinite(vp.fullWidth) ||
+      !Number.isFinite(vp.fullHeight) ||
+      vp.fullWidth <= 0 ||
+      vp.fullHeight <= 0 ||
+      vp.width <= 0 ||
+      vp.height <= 0
+    ) {
+      return null;
+    }
+    return {
+      type: 'desktop-viewport',
+      payload: {
+        screenKey: vp.screenKey,
+        isPrimary: vp.isPrimary,
+        screenCount: Math.max(1, Math.round(vp.screenCount)),
+        fullWidth: vp.fullWidth,
+        fullHeight: vp.fullHeight,
+        offsetX: vp.offsetX,
+        offsetY: vp.offsetY,
+        width: vp.width,
+        height: vp.height,
+        allScreens: Array.isArray(vp.allScreens) ? vp.allScreens : undefined,
+      },
+    };
+  }
+
+  if (obj.type === 'ecosystem-sync') {
+    const snap = obj.payload as Partial<EcosystemSyncSnapshot>;
+    if (
+      typeof snap.elapsed !== 'number' ||
+      !Number.isFinite(snap.elapsed) ||
+      typeof snap.worldDay !== 'number' ||
+      !Number.isFinite(snap.worldDay) ||
+      !snap.fox ||
+      !snap.deer ||
+      !Array.isArray(snap.rabbits) ||
+      !Array.isArray(snap.sparrows) ||
+      !Array.isArray(snap.owls) ||
+      !Array.isArray(snap.hedgehogs)
+    ) {
+      return null;
+    }
+    return {
+      type: 'ecosystem-sync',
+      payload: snap as EcosystemSyncSnapshot,
+    };
+  }
+
   return null;
 }
 
@@ -486,6 +651,13 @@ export function sendHostOpenEnvFolder(): boolean {
 
 export function sendHostQuitApp(): boolean {
   return postMessageToMacOSHost({ type: 'quit-app' });
+}
+
+export function sendHostEcosystemSync(snapshot: EcosystemSyncSnapshot): boolean {
+  return postMessageToMacOSHost({
+    type: 'ecosystem-sync',
+    payload: snapshot,
+  });
 }
 
 /**

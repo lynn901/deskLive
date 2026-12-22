@@ -200,10 +200,10 @@ export const POND_CENTER: { x: number; z: number } = {
 };
 
 export const WORLD_BOUNDS: { minX: number; maxX: number; minZ: number; maxZ: number } = {
-  minX: -95,
-  maxX: 95,
-  minZ: -100,
-  maxZ: 48,
+  minX: -193,
+  maxX: 193,
+  minZ: -210,
+  maxZ: 114,
 };
 
 export const WALKABLE_BOUNDS = {
@@ -219,10 +219,10 @@ export const WALKABLE_BOUNDS = {
  * left/right forested slopes, sunlit middle orchard hill, and distant mountain ridge.
  */
 export const ANIMAL_ROAM_BOUNDS: { minX: number; maxX: number; minZ: number; maxZ: number } = {
-  minX: -54,
-  maxX: 54,
-  minZ: -68,
-  maxZ: 24,
+  minX: -108,
+  maxX: 108,
+  minZ: -136,
+  maxZ: 48,
 };
 
 export interface AnimalObstacle {
@@ -248,7 +248,7 @@ export function getActiveWorldAreaScale(): number {
 
 /**
  * Updates the active world area multiplier (1.0x to 4.0x), synchronously scaling
- * `WORLD_BOUNDS` and `ANIMAL_ROAM_BOUNDS` while keeping the core 1.0x geometry identical.
+ * `WORLD_BOUNDS` and `ANIMAL_ROAM_BOUNDS` across the 4x-enlarged forest footprint.
  */
 export function setActiveWorldAreaScale(areaMultiplier: number): void {
   const safeArea = clampWorldAreaMultiplier(areaMultiplier);
@@ -258,29 +258,18 @@ export function setActiveWorldAreaScale(areaMultiplier: number): void {
   });
   activeWorldLinearScale = budget.linearScale;
 
-  if (safeArea <= 1.01) {
-    WORLD_BOUNDS.minX = -95;
-    WORLD_BOUNDS.maxX = 95;
-    WORLD_BOUNDS.minZ = -100;
-    WORLD_BOUNDS.maxZ = 48;
-    ANIMAL_ROAM_BOUNDS.minX = -54;
-    ANIMAL_ROAM_BOUNDS.maxX = 54;
-    ANIMAL_ROAM_BOUNDS.minZ = -68;
-    ANIMAL_ROAM_BOUNDS.maxZ = 24;
-  } else {
-    const halfW = Math.round(budget.terrainWidth * 0.5 - 3);
-    const halfD = Math.round(budget.terrainDepth * 0.5 - 4);
-    WORLD_BOUNDS.minX = -halfW;
-    WORLD_BOUNDS.maxX = halfW;
-    WORLD_BOUNDS.minZ = budget.terrainCenterZ - halfD;
-    WORLD_BOUNDS.maxZ = budget.terrainCenterZ + halfD;
+  const halfW = Math.round(budget.terrainWidth * 0.5 - 3);
+  const halfD = Math.round(budget.terrainDepth * 0.5 - 4);
+  WORLD_BOUNDS.minX = -halfW;
+  WORLD_BOUNDS.maxX = halfW;
+  WORLD_BOUNDS.minZ = budget.terrainCenterZ - halfD;
+  WORLD_BOUNDS.maxZ = budget.terrainCenterZ + halfD;
 
-    const roamExpand = 1 + (budget.linearScale - 1) * 0.72;
-    ANIMAL_ROAM_BOUNDS.minX = -Math.round(54 * roamExpand);
-    ANIMAL_ROAM_BOUNDS.maxX = Math.round(54 * roamExpand);
-    ANIMAL_ROAM_BOUNDS.minZ = -Math.round(68 * roamExpand);
-    ANIMAL_ROAM_BOUNDS.maxZ = Math.round(24 + (budget.linearScale - 1) * 18);
-  }
+  const roamExpand = 1 + (budget.linearScale - 1) * 0.72;
+  ANIMAL_ROAM_BOUNDS.minX = -Math.round(108 * roamExpand);
+  ANIMAL_ROAM_BOUNDS.maxX = Math.round(108 * roamExpand);
+  ANIMAL_ROAM_BOUNDS.minZ = -Math.round(136 * roamExpand);
+  ANIMAL_ROAM_BOUNDS.maxZ = Math.round(48 + (budget.linearScale - 1) * 36);
   cachedPondWaterY = null;
 }
 
@@ -452,13 +441,14 @@ function highlandBaseTerrainHeightAt(x: number, z: number): number {
     3.6 * gaussian2D(x, z, -1.0, -73.0, 15.0, 12.0) -
     3.8 * gaussian2D(x, z, -1.0, -63.0, 9.5, 15.0);
 
-  // Natural outer boundary hills + extended alpine range when world area is expanded beyond 1x
-  const outerRimRadius = 64 * activeWorldLinearScale;
+  // Natural outer boundary hills + extended alpine range across the 4x-enlarged terrain
+  const effectiveLinearScale = activeWorldLinearScale * 2.0;
+  const outerRimRadius = 64 * effectiveLinearScale;
   const radialFromCenter = Math.hypot(x * 0.85, z + 18);
   const outerDist = Math.max(0, radialFromCenter - outerRimRadius);
   const outerLift = Math.min(7.5, outerDist * 0.12);
   let extendedRange = 0;
-  if (activeWorldLinearScale > 1.02 && radialFromCenter > 58) {
+  if (radialFromCenter > 58) {
     const extT = Math.min(1, (radialFromCenter - 58) / 26);
     const smoothExt = extT * extT * (3 - 2 * extT);
     const ridgeWave =
@@ -521,13 +511,14 @@ function valleyBaseTerrainHeightAt(x: number, z: number): number {
   const farLeftRidge = 9.8 * gaussian2D(x, z, -22, -62, 26, 17);
   const farCenterSaddle = 8.6 * gaussian2D(x, z, -3, -72, 24, 15);
 
-  // Outer perimeter natural hills + extended pastoral hills when world area is expanded beyond 1x
-  const outerRimRadius = 62 * activeWorldLinearScale;
+  // Outer perimeter natural hills + extended pastoral hills across the 4x-enlarged terrain
+  const effectiveLinearScale = activeWorldLinearScale * 2.0;
+  const outerRimRadius = 62 * effectiveLinearScale;
   const radialFromCenter = Math.hypot(x * 0.85, z + 18);
   const outerDist = Math.max(0, radialFromCenter - outerRimRadius);
   const outerLift = Math.min(7.5, outerDist * 0.12);
   let extendedHills = 0;
-  if (activeWorldLinearScale > 1.02 && radialFromCenter > 58) {
+  if (radialFromCenter > 58) {
     const extT = Math.min(1, (radialFromCenter - 58) / 24);
     const smoothExt = extT * extT * (3 - 2 * extT);
     const rollingOuter =
@@ -573,8 +564,9 @@ function plainsBaseTerrainHeightAt(x: number, z: number): number {
   const softEastRise = 0.72 * gaussian2D(x, z, 31.0, -18.0, 22.0, 24.0);
   const softNorthRise = 0.58 * gaussian2D(x, z, -4.0, -48.0, 32.0, 18.0);
 
-  // Subtle distant outer earth berm pushed smoothly to expanded perimeter on larger plains
-  const outerDist = Math.max(0, Math.hypot(x * 0.82, z + 20) - 66 * activeWorldLinearScale);
+  // Subtle distant outer earth berm pushed smoothly to expanded 4x perimeter on larger plains
+  const effectiveLinearScale = activeWorldLinearScale * 2.0;
+  const outerDist = Math.max(0, Math.hypot(x * 0.82, z + 20) - 66 * effectiveLinearScale);
   const outerBerm = Math.min(1.6, outerDist * 0.045);
 
   let h = 3.75 + gentleSwell + softWestRise + softEastRise + softNorthRise + outerBerm;
@@ -876,6 +868,68 @@ export function computeGenerationSeedDispersal(
  * Core Year-1 framing uses `seed`, while newly growing multi-year recruitment trees use
  * `recruitmentSeed` so newly sprouting trees naturally appear in fresh random positions.
  */
+/**
+ * Lightweight O(1) 2D spatial hash grid for enforcing minimum plant-to-plant spacing
+ * without string-key allocations or quadratic distance scans.
+ */
+class SpatialOccupancyGrid {
+  private readonly invCell: number;
+  private readonly buckets = new Map<number, Array<{ x: number; z: number; r: number }>>();
+
+  constructor(cellSize: number) {
+    this.invCell = 1 / Math.max(0.5, cellSize);
+  }
+
+  private key(cx: number, cz: number): number {
+    return (cx + 4096) * 8192 + (cz + 4096);
+  }
+
+  insert(x: number, z: number, r: number): void {
+    const cx = Math.floor(x * this.invCell);
+    const cz = Math.floor(z * this.invCell);
+    const k = this.key(cx, cz);
+    let bucket = this.buckets.get(k);
+    if (!bucket) {
+      bucket = [];
+      this.buckets.set(k, bucket);
+    }
+    bucket.push({ x, z, r });
+  }
+
+  isClear(x: number, z: number, minRadius: number, otherWeight = 1.0): boolean {
+    const cx = Math.floor(x * this.invCell);
+    const cz = Math.floor(z * this.invCell);
+    const reach = Math.max(1, Math.ceil(minRadius * 2.2 * this.invCell));
+    for (let dx = -reach; dx <= reach; dx++) {
+      for (let dz = -reach; dz <= reach; dz++) {
+        const bucket = this.buckets.get(this.key(cx + dx, cz + dz));
+        if (!bucket) continue;
+        for (let i = 0; i < bucket.length; i++) {
+          const e = bucket[i];
+          const minDist = minRadius + e.r * otherWeight;
+          const ox = x - e.x;
+          const oz = z - e.z;
+          if (ox * ox + oz * oz < minDist * minDist) return false;
+        }
+      }
+    }
+    return true;
+  }
+}
+
+/**
+ * Smooth low-contrast ecological density wave in [0.42, 1.0] so groves breathe
+ * naturally across the landscape without creating bare patches or dense blobs.
+ */
+function sampleEcologicalDensity(x: number, z: number, phase: number): number {
+  const n1 =
+    Math.sin(x * 0.045 + z * 0.028 + phase) *
+    Math.cos(z * 0.041 - x * 0.022 + phase * 0.7);
+  const n2 = Math.sin((x - z) * 0.024 + phase * 1.3) * 0.5;
+  const norm = Math.max(0, Math.min(1, (n1 + n2 + 1.5) / 3.0));
+  return 0.42 + 0.58 * norm;
+}
+
 export function generateLandscapePlacements(
   seed = 202604,
   recruitmentSeed?: number,
@@ -931,11 +985,14 @@ function generateValleyPlacements(
     { x: 13.4, z: 18.6, r: 3.3, h: 3.2, v: 2 },
     { x: 16.8, z: 17.6, r: 3.6, h: 3.5, v: 0 },
   ];
+  const coreBushGrid = new SpatialOccupancyGrid(6);
   for (let i = 0; i < fgClusters.length; i++) {
     const c = fgClusters[i];
+    const bx = c.x + (rand() - 0.5) * 0.5;
+    const bz = c.z + (rand() - 0.5) * 0.4;
     bushes.push({
-      x: c.x + (rand() - 0.5) * 0.5,
-      z: c.z + (rand() - 0.5) * 0.4,
+      x: bx,
+      z: bz,
       scaleX: c.r * (0.94 + rand() * 0.18),
       scaleY: c.h * (0.92 + rand() * 0.16),
       scaleZ: c.r * (0.86 + rand() * 0.18),
@@ -944,14 +1001,20 @@ function generateValleyPlacements(
       variant: c.v,
       isRecruitment: false,
     });
+    coreBushGrid.insert(bx, bz, 1.3);
   }
+  coreBushGrid.insert(5.5, -28.0, 1.1);
+  coreBushGrid.insert(3.4, -27.2, 1.1);
 
   const sampleWoodlandBushes = (
-    candidateCount: number,
+    targetCount: number,
     rng: () => number,
     isRecruitment: boolean,
   ) => {
-    for (let i = 0; i < candidateCount; i++) {
+    const minRadius = isRecruitment ? 0.98 : 1.18;
+    let placed = 0;
+    const maxAttempts = targetCount * 7;
+    for (let i = 0; i < maxAttempts && placed < targetCount; i++) {
       const x = (rng() - 0.5) * 116;
       const z = -74 + rng() * 94;
 
@@ -963,6 +1026,9 @@ function generateValleyPlacements(
       if (isNearPond(x, z, 3.6)) continue;
 
       const distFromCenterZ = Math.abs(z + 4);
+      if (distFromCenterZ > 32 && rng() < 0.25) continue;
+      if (!coreBushGrid.isClear(x, z, minRadius)) continue;
+
       const isFarRidge = z < -42;
       const baseRadius = isFarRidge
         ? 2.4 + rng() * 2.1
@@ -989,8 +1055,6 @@ function generateValleyPlacements(
         variant = [1, 3, 5, 5, 0][Math.floor(rng() * 5)];
       }
 
-      if (distFromCenterZ > 32 && rng() < 0.25) continue;
-
       bushes.push({
         x,
         z,
@@ -1002,11 +1066,13 @@ function generateValleyPlacements(
         variant,
         isRecruitment,
       });
+      coreBushGrid.insert(x, z, minRadius);
+      placed++;
     }
   };
 
   // 2A. Core Year-1 woodland foliage masses
-  sampleWoodlandBushes(456, rand, false);
+  sampleWoodlandBushes(340, rand, false);
 
   // Add a small scalloped bush cluster on the right side of the middle sunlit meadow (like reference!)
   bushes.push(
@@ -1015,7 +1081,7 @@ function generateValleyPlacements(
   );
 
   // 2B. Multi-decade newly growing woodland recruitment sites (randomized fresh per session!)
-  sampleWoodlandBushes(304, recruitRand, true);
+  sampleWoodlandBushes(215, recruitRand, true);
 
   // 3. Tall slender dark cypress / poplar spires (3 hand-drawn curved variants)
   const heroCypresses: CypressPlacement[] = [
@@ -1034,15 +1100,22 @@ function generateValleyPlacements(
     { x: -17.5, z: -15.0, height: 8.8, radius: 1.12, leanX: 0.01, leanZ: 0.0, colorIndex: 1, variant: 0, isRecruitment: false },
   ];
   cypresses.push(...heroCypresses);
+  const coreCypressGrid = new SpatialOccupancyGrid(6);
+  for (const hc of heroCypresses) {
+    coreCypressGrid.insert(hc.x, hc.z, 1.6);
+  }
+  coreCypressGrid.insert(HERO_LANDMARKS.loneTree.x, HERO_LANDMARKS.loneTree.z, 2.4);
 
   const sampleCypresses = (
-    count: number,
+    targetCount: number,
     farRidgeCut: number,
     rng: () => number,
     isRecruitment: boolean,
   ) => {
-    for (let i = 0; i < count; i++) {
-      const isFarRidge = i < farRidgeCut;
+    let placed = 0;
+    const maxAttempts = targetCount * 6;
+    for (let i = 0; i < maxAttempts && placed < targetCount; i++) {
+      const isFarRidge = placed < farRidgeCut;
       const x = isFarRidge ? (rng() - 0.5) * 104 : (rng() - 0.5) * 92;
       const z = isFarRidge ? -68 + rng() * 24 : -42 + rng() * 52;
 
@@ -1050,10 +1123,11 @@ function generateValleyPlacements(
       if (isNearPond(x, z, 1.8)) continue;
       if (z > 14 && Math.abs(x) < 16) continue;
 
-      // Avoid crowding right next to hero signature cypress
+      // Avoid crowding right next to hero signature cypress or existing cypresses
       if (Math.hypot(x - HERO_LANDMARKS.signatureCypress.x, z - HERO_LANDMARKS.signatureCypress.z) < 4.0) {
         continue;
       }
+      if (!coreCypressGrid.isClear(x, z, 1.55)) continue;
 
       const height = isFarRidge ? 6.8 + rng() * 5.8 : 6.2 + rng() * 4.8;
       cypresses.push({
@@ -1067,13 +1141,15 @@ function generateValleyPlacements(
         variant: Math.floor(rng() * 3),
         isRecruitment,
       });
+      coreCypressGrid.insert(x, z, 1.55);
+      placed++;
     }
   };
 
   // 3A. Core Year-1 midground & horizon ridge cypresses
-  sampleCypresses(70, 40, rand, false);
+  sampleCypresses(66, 36, rand, false);
   // 3B. Multi-decade newly growing recruitment cypresses (randomized fresh per session!)
-  sampleCypresses(44, 24, recruitRand, true);
+  sampleCypresses(36, 20, recruitRand, true);
 
   // 4. Small solitary trees scattered on the sunlit middle hill
   //    Indices 0..7 are present in Year 1; newly sprouting multi-year hillside saplings are sampled
@@ -1536,11 +1612,14 @@ function generateHighlandPlacements(
     { x: 13.8, z: 18.2, r: 3.4, h: 3.1, v: 2 },
     { x: 17.6, z: 15.8, r: 3.6, h: 3.4, v: 0 },
   ];
+  const coreBushGrid = new SpatialOccupancyGrid(6);
   for (let i = 0; i < fgClusters.length; i++) {
     const c = fgClusters[i];
+    const bx = c.x + (rand() - 0.5) * 0.5;
+    const bz = c.z + (rand() - 0.5) * 0.4;
     bushes.push({
-      x: c.x + (rand() - 0.5) * 0.5,
-      z: c.z + (rand() - 0.5) * 0.4,
+      x: bx,
+      z: bz,
       scaleX: c.r * (0.94 + rand() * 0.18),
       scaleY: c.h * (0.92 + rand() * 0.16),
       scaleZ: c.r * (0.86 + rand() * 0.18),
@@ -1549,15 +1628,19 @@ function generateHighlandPlacements(
       variant: c.v,
       isRecruitment: false,
     });
+    coreBushGrid.insert(bx, bz, 1.3);
   }
 
   // 2. Woodland foliage masses clothing the western pine ridge, eastern bluff & twin alpine shoulders
   const sampleHighlandBushes = (
-    candidateCount: number,
+    targetCount: number,
     rng: () => number,
     isRecruitment: boolean,
   ) => {
-    for (let i = 0; i < candidateCount; i++) {
+    const minRadius = isRecruitment ? 0.98 : 1.18;
+    let placed = 0;
+    const maxAttempts = targetCount * 7;
+    for (let i = 0; i < maxAttempts && placed < targetCount; i++) {
       const x = (rng() - 0.5) * 116;
       const z = -74 + rng() * 94;
 
@@ -1569,6 +1652,7 @@ function generateHighlandPlacements(
       if (z > -8.0 && z < 7.0 && x > -6.5 && x < 5.5) continue;
       // Leave dramatic rocky crag peaks lightly wooded rather than smothering the summits
       if (groundHeightAt(x, z) > 22.5 && rng() < 0.55) continue;
+      if (!coreBushGrid.isClear(x, z, minRadius)) continue;
 
       const isFarPeak = z < -42;
       const baseRadius = isFarPeak ? 2.2 + rng() * 1.9 : 1.85 + rng() * 2.0;
@@ -1597,10 +1681,12 @@ function generateHighlandPlacements(
         variant,
         isRecruitment,
       });
+      coreBushGrid.insert(x, z, minRadius);
+      placed++;
     }
   };
-  sampleHighlandBushes(430, rand, false);
-  sampleHighlandBushes(270, recruitRand, true);
+  sampleHighlandBushes(310, rand, false);
+  sampleHighlandBushes(190, recruitRand, true);
 
   // 3. Tall Alpine Cypress Spires accentuating the eastern rocky bluff & soaring twin skyline peaks
   const heroCypresses: CypressPlacement[] = [
@@ -1619,15 +1705,22 @@ function generateHighlandPlacements(
     { x: 13.4, z: -36.0, height: 11.8, radius: 1.36, leanX: -0.01, leanZ: 0.01, colorIndex: 1, variant: 2, isRecruitment: false },
   ];
   cypresses.push(...heroCypresses);
+  const coreCypressGrid = new SpatialOccupancyGrid(6);
+  for (const hc of heroCypresses) {
+    coreCypressGrid.insert(hc.x, hc.z, 1.6);
+  }
+  coreCypressGrid.insert(HERO_LANDMARKS.loneTree.x, HERO_LANDMARKS.loneTree.z, 2.4);
 
   const sampleHighlandCypresses = (
-    count: number,
+    targetCount: number,
     farRidgeCut: number,
     rng: () => number,
     isRecruitment: boolean,
   ) => {
-    for (let i = 0; i < count; i++) {
-      const isFarRidge = i < farRidgeCut;
+    let placed = 0;
+    const maxAttempts = targetCount * 6;
+    for (let i = 0; i < maxAttempts && placed < targetCount; i++) {
+      const isFarRidge = placed < farRidgeCut;
       const x = isFarRidge ? (rng() - 0.5) * 102 : (rng() - 0.5) * 90;
       const z = isFarRidge ? -70 + rng() * 26 : -44 + rng() * 52;
 
@@ -1637,6 +1730,7 @@ function generateHighlandPlacements(
       if (Math.hypot(x - HERO_LANDMARKS.signatureCypress.x, z - HERO_LANDMARKS.signatureCypress.z) < 4.0) {
         continue;
       }
+      if (!coreCypressGrid.isClear(x, z, 1.55)) continue;
 
       const height = isFarRidge ? 7.4 + rng() * 6.2 : 6.6 + rng() * 5.2;
       cypresses.push({
@@ -1650,10 +1744,12 @@ function generateHighlandPlacements(
         variant: Math.floor(rng() * 3),
         isRecruitment,
       });
+      coreCypressGrid.insert(x, z, 1.55);
+      placed++;
     }
   };
-  sampleHighlandCypresses(82, 46, rand, false);
-  sampleHighlandCypresses(44, 24, recruitRand, true);
+  sampleHighlandCypresses(72, 40, rand, false);
+  sampleHighlandCypresses(36, 20, recruitRand, true);
 
   // 4. Solitary deciduous terrace trees dotting the stepped highland ledges & pass approach
   const smallTrees: SmallTreePlacement[] = [
@@ -2040,11 +2136,14 @@ function generatePlainsPlacements(
     { x: 11.4, z: 18.4, r: 2.6, h: 2.1, v: 4 },
     { x: 16.4, z: 16.0, r: 3.1, h: 2.4, v: 1 },
   ];
+  const coreBushGrid = new SpatialOccupancyGrid(6);
   for (let i = 0; i < fgClusters.length; i++) {
     const c = fgClusters[i];
+    const bx = c.x + (rand() - 0.5) * 0.45;
+    const bz = c.z + (rand() - 0.5) * 0.4;
     bushes.push({
-      x: c.x + (rand() - 0.5) * 0.45,
-      z: c.z + (rand() - 0.5) * 0.4,
+      x: bx,
+      z: bz,
       scaleX: c.r * (0.94 + rand() * 0.16),
       scaleY: c.h * (0.92 + rand() * 0.15),
       scaleZ: c.r * (0.88 + rand() * 0.16),
@@ -2053,16 +2152,20 @@ function generatePlainsPlacements(
       variant: c.v,
       isRecruitment: false,
     });
+    coreBushGrid.insert(bx, bz, 1.3);
   }
 
   // 2. Understory woodland fern & shrub mounds scattered beneath the flat forest canopy
   //    Kept slightly lower than hillside bushes so tall tree trunks & layered broadleaf crowns shine!
   const samplePlainsBushes = (
-    candidateCount: number,
+    targetCount: number,
     rng: () => number,
     isRecruitment: boolean,
   ) => {
-    for (let i = 0; i < candidateCount; i++) {
+    const minRadius = isRecruitment ? 1.02 : 1.22;
+    let placed = 0;
+    const maxAttempts = targetCount * 7;
+    for (let i = 0; i < maxAttempts && placed < targetCount; i++) {
       const x = (rng() - 0.5) * 124;
       const z = -76 + rng() * 96;
 
@@ -2070,6 +2173,7 @@ function generatePlainsPlacements(
       if (isInsideOpenMeadow(x, z)) continue;
       if (isNearHeroSubject(x, z, 4.2)) continue;
       if (isNearPond(x, z, 3.0)) continue;
+      if (!coreBushGrid.isClear(x, z, minRadius)) continue;
 
       const isFarWoods = z < -40;
       const baseRadius = isFarWoods ? 2.1 + rng() * 1.8 : 1.55 + rng() * 1.65;
@@ -2098,10 +2202,12 @@ function generatePlainsPlacements(
         variant,
         isRecruitment,
       });
+      coreBushGrid.insert(x, z, minRadius);
+      placed++;
     }
   };
-  samplePlainsBushes(310, rand, false);
-  samplePlainsBushes(180, recruitRand, true);
+  samplePlainsBushes(240, rand, false);
+  samplePlainsBushes(140, recruitRand, true);
 
   // 3. Stately Woodland Cypress Spires woven into the flat forest & distant horizon treeline
   const heroCypresses: CypressPlacement[] = [
@@ -2535,11 +2641,10 @@ function generatePlainsPlacements(
 }
 
 /**
- * Populates the expanded outer landscape ring when `activeWorldAreaScale > 1.0` using
- * lush multi-layered woodland groves (overlapping bushes + broad-crowned trees + cypresses
- * + flowering undergrowth) distributed smoothly from the core perimeter out to the horizon,
- * while strictly enforcing OOM-safe instance ceilings across every foliage layer.
- * At 1.0x area, returns the exact core placement lists untouched.
+ * Populates the expanded outer landscape ring from `1.0x` up to `4.0x` using
+ * equal-area stratified jittered blue-noise sampling, complementary ecological
+ * density waves, and cross-layer spatial occupancy hashing so foliage breathes
+ * organically across all 4 quadrants without clumping, stacking, or overlapping.
  */
 function applyOuterAreaVistaAndCaps(
   result: {
@@ -2561,205 +2666,277 @@ function applyOuterAreaVistaAndCaps(
     isSoftwareGl,
   });
 
-  if (activeWorldAreaScale <= 1.02) {
-    return result;
-  }
-
   const outerRand = mulberry32((((seed ^ 0x9f3b21) >>> 0) + Math.round(activeWorldAreaScale * 97)) || 1);
   const minX = WORLD_BOUNDS.minX + 7;
   const maxX = WORLD_BOUNDS.maxX - 7;
   const minZ = WORLD_BOUNDS.minZ + 9;
   const maxZ = WORLD_BOUNDS.maxZ - 7;
-  const centerZ = budget.terrainCenterZ;
-  const maxSpanX = Math.max(70, (maxX - minX) * 0.5);
-  const maxSpanZ = Math.max(60, (maxZ - minZ) * 0.5);
+  const spanX = Math.max(20, maxX - minX);
+  const spanZ = Math.max(20, maxZ - minZ);
 
   const isPlains = activeTerrainPreset === 'plains';
   const isHighland = activeTerrainPreset === 'highland';
 
-  // Core 1x exclusion ellipse (slightly tighter so there is NO sparse seam around the original 1x perimeter)
+  // Pre-seed shared spatial occupancy grids with ALL core plants so outer-ring flora
+  // never overlaps core placements along the inner/outer transition seam.
+  const canopyTreeGrid = new SpatialOccupancyGrid(10);
+  canopyTreeGrid.insert(HERO_LANDMARKS.loneTree.x, HERO_LANDMARKS.loneTree.z, 3.0);
+  for (const c of result.cypresses) canopyTreeGrid.insert(c.x, c.z, 1.6);
+  for (const t of result.smallTrees) canopyTreeGrid.insert(t.x, t.z, 2.0);
+  for (const a of result.appleTrees) canopyTreeGrid.insert(a.x, a.z, 2.0);
+  for (const w of result.willowTrees) canopyTreeGrid.insert(w.x, w.z, 2.2);
+  for (const s of result.sakuraTrees) canopyTreeGrid.insert(s.x, s.z, 2.0);
+
+  const bushGrid = new SpatialOccupancyGrid(8);
+  for (const b of result.bushes) bushGrid.insert(b.x, b.z, 1.3);
+
+  const flowerGrid = new SpatialOccupancyGrid(6);
+  for (const f of result.seasonalFlowers) flowerGrid.insert(f.x, f.z, 0.7);
+
+  // Core exclusion ellipse (slightly tighter; shared grids prevent any seam overlap)
   const isInOuterRing = (x: number, z: number): boolean => {
     if (x < minX || x > maxX || z < minZ || z > maxZ) return false;
     // Keep foreground camera entry lane clear right in front of default storybook vantage
     if (z > 18.0 && z < 44.0 && Math.abs(x) < 13.0) return false;
+    if (isInsideOpenMeadow(x, z)) return false;
     if (isNearPond(x, z, 3.6) || isNearHeroSubject(x, z, 5.2)) return false;
-    const coreNorm = Math.pow(x / 54.0, 2) + Math.pow((z + 22.0) / 46.0, 2);
+    const coreNorm = Math.pow(x / 50.0, 2) + Math.pow((z + 22.0) / 42.0, 2);
     return coreNorm >= 1.0;
   };
 
-  // Sample outer points with smooth radial falloff: ~62% in lush mid-outer belt, ~38% across deep outer frontier
-  const sampleOuterPoint = (preferMidBelt = true): Vec2 | null => {
-    for (let attempt = 0; attempt < 28; attempt++) {
-      let x: number;
-      let z: number;
-      if (preferMidBelt && outerRand() < 0.64) {
-        const angle = outerRand() * Math.PI * 2;
-        const radial = 0.44 + Math.pow(outerRand(), 0.78) * 0.48;
-        x = Math.cos(angle) * maxSpanX * radial;
-        z = centerZ + Math.sin(angle) * maxSpanZ * radial;
-      } else {
-        x = minX + outerRand() * (maxX - minX);
-        z = minZ + outerRand() * (maxZ - minZ);
-      }
-      if (isInOuterRing(x, z)) return { x, z };
-    }
-    return null;
-  };
-
-  // Build evenly-spaced organic woodland grove centers across 360° of the expanded territory
-  // (using golden-angle stratified rings so no eastern/western flank is ever left bare)
-  const groveCount = Math.round(42 + (budget.areaMultiplier - 1.0) * 32);
-  const groveCenters: Array<{ x: number; z: number; radius: number }> = [];
-  const goldenAngle = 2.399963229728653;
-  for (let i = 0; i < groveCount; i++) {
-    const t = (i + 0.5) / groveCount;
-    const angle = i * goldenAngle + (outerRand() - 0.5) * 0.35;
-    const radial = 0.38 + Math.sqrt(t) * 0.58;
-    const gx = Math.cos(angle) * maxSpanX * radial;
-    const gz = centerZ + Math.sin(angle) * maxSpanZ * radial;
-    const pt = isInOuterRing(gx, gz) ? { x: gx, z: gz } : sampleOuterPoint(i < groveCount * 0.65);
-    if (!pt) continue;
-    groveCenters.push({
-      x: pt.x,
-      z: pt.z,
-      radius: (isPlains ? 10.5 : 12.0) + outerRand() * 10.0,
-    });
-  }
-
-  const sampleClusteredOuterPoint = (clusterChance = 0.76): Vec2 | null => {
-    if (groveCenters.length > 0 && outerRand() < clusterChance) {
-      for (let attempt = 0; attempt < 10; attempt++) {
-        const g = groveCenters[Math.floor(outerRand() * groveCenters.length)];
-        const ang = outerRand() * Math.PI * 2;
-        const dist = Math.sqrt(outerRand()) * g.radius;
-        const x = g.x + Math.cos(ang) * dist;
-        const z = g.z + Math.sin(ang) * dist;
-        if (isInOuterRing(x, z)) return { x, z };
+  // Equal-area stratified jittered grid over the entire outer rectangle, then Fisher–Yates shuffled.
+  // Eliminates polar center-pileup and produces balanced density across all 4 quadrants.
+  const buildStratifiedCandidates = (
+    targetCount: number,
+    oversampleFactor: number,
+    rng: () => number,
+  ): Vec2[] => {
+    if (targetCount <= 0) return [];
+    const desired = Math.max(64, Math.ceil(targetCount * oversampleFactor));
+    const aspect = spanX / spanZ;
+    const cols = Math.max(4, Math.ceil(Math.sqrt(desired * aspect)));
+    const rows = Math.max(4, Math.ceil(desired / cols));
+    const cellW = spanX / cols;
+    const cellH = spanZ / rows;
+    const pts: Vec2[] = [];
+    for (let r = 0; r < rows; r++) {
+      const z0 = minZ + r * cellH;
+      for (let c = 0; c < cols; c++) {
+        const x = minX + (c + 0.12 + rng() * 0.76) * cellW;
+        const z = z0 + (0.12 + rng() * 0.76) * cellH;
+        if (isInOuterRing(x, z)) pts.push({ x, z });
       }
     }
-    return sampleOuterPoint(true);
+    for (let i = pts.length - 1; i > 0; i--) {
+      const j = Math.floor(rng() * (i + 1));
+      const tmp = pts[i];
+      pts[i] = pts[j];
+      pts[j] = tmp;
+    }
+    return pts;
   };
 
-  // 1. Lush outer-ring woodland bush masses (clustered undergrowth + rounded canopy mounds)
-  const bushQuota = Math.min(budget.outerBushesCap, Math.max(0, budget.maxBushes - result.bushes.length));
-  for (let i = 0; i < bushQuota; i++) {
-    const pt = sampleClusteredOuterPoint(0.8);
-    if (!pt) break;
-    if (isHighland && groundHeightAt(pt.x, pt.z) > 26 && outerRand() < 0.35) continue;
-    const baseRadius = (isPlains ? 2.2 : 2.5) + outerRand() * 2.4;
-    const heightFactor = (isPlains ? 0.62 : 0.74) + outerRand() * 0.34;
-    result.bushes.push({
-      x: pt.x,
-      z: pt.z,
-      scaleX: baseRadius * (0.94 + outerRand() * 0.34),
-      scaleY: baseRadius * heightFactor,
-      scaleZ: baseRadius * (0.88 + outerRand() * 0.30),
-      rotationY: outerRand() * Math.PI * 2,
-      colorIndex: outerRand() < 0.45 ? 5 : outerRand() < 0.78 ? 4 : 3,
-      variant: Math.floor(outerRand() * 6),
-      isRecruitment: false,
-    });
-  }
+  // Two-pass ecological selection helper: first pass respects gentle ecological density waves,
+  // second pass fills any remaining quota from deferred candidates while keeping spacing intact.
+  const selectOuterPoints = (
+    quota: number,
+    oversampleFactor: number,
+    weightFn: (pt: Vec2) => number,
+    canPlace: (pt: Vec2) => boolean,
+    onPlace: (pt: Vec2) => void,
+  ): void => {
+    if (quota <= 0) return;
+    const candidates = buildStratifiedCandidates(quota, oversampleFactor, outerRand);
+    const deferred: Vec2[] = [];
+    let placed = 0;
 
-  // 2. Outer-ring cypress groves & alpine ridge silhouettes
-  const cypressQuota = Math.min(
-    budget.outerCypressesCap,
-    Math.max(0, budget.maxCypresses - result.cypresses.length),
-  );
-  for (let i = 0; i < cypressQuota; i++) {
-    const pt = sampleClusteredOuterPoint(0.74);
-    if (!pt) break;
-    result.cypresses.push({
-      x: pt.x,
-      z: pt.z,
-      height: (isPlains ? 9.5 : 10.6) + outerRand() * 7.6,
-      radius: 1.16 + outerRand() * 0.62,
-      leanX: (outerRand() - 0.5) * 0.04,
-      leanZ: (outerRand() - 0.5) * 0.04,
-      colorIndex: outerRand() < 0.58 ? 2 : outerRand() < 0.85 ? 1 : 0,
-      variant: Math.floor(outerRand() * 3),
-      isRecruitment: false,
-    });
-  }
+    for (let i = 0; i < candidates.length && placed < quota; i++) {
+      const pt = candidates[i];
+      if (outerRand() > weightFn(pt)) {
+        deferred.push(pt);
+        continue;
+      }
+      if (!canPlace(pt)) continue;
+      onPlace(pt);
+      placed++;
+    }
 
-  // 3. Outer-ring broad-crowned deciduous woodland groves
+    for (let i = 0; i < deferred.length && placed < quota; i++) {
+      const pt = deferred[i];
+      if (!canPlace(pt)) continue;
+      onPlace(pt);
+      placed++;
+    }
+  };
+
+  const scaleSpacing = 1 + (budget.linearScale - 1) * 0.45;
+
+  // 1. Outer-ring broad-crowned deciduous woodland groves (phase 0.4)
   const smallTreeQuota = Math.min(
     budget.outerSmallTreesCap,
     Math.max(0, budget.maxSmallTrees - result.smallTrees.length),
   );
-  for (let i = 0; i < smallTreeQuota; i++) {
-    const pt = sampleClusteredOuterPoint(0.8);
-    if (!pt) break;
-    result.smallTrees.push({
-      x: pt.x,
-      z: pt.z,
-      scale: (isPlains ? 1.3 : 1.24) + outerRand() * 0.64,
-      rotationY: outerRand() * Math.PI * 2,
-      colorIndex: outerRand() < 0.48 ? 2 : outerRand() < 0.82 ? 3 : 1,
-      variant: Math.floor(outerRand() * 3),
-      isRecruitment: false,
-    });
-  }
+  const smallTreeRadius = 3.2 * scaleSpacing;
+  selectOuterPoints(
+    smallTreeQuota,
+    3.6,
+    (pt) => sampleEcologicalDensity(pt.x, pt.z, 0.4),
+    (pt) => canopyTreeGrid.isClear(pt.x, pt.z, smallTreeRadius),
+    (pt) => {
+      canopyTreeGrid.insert(pt.x, pt.z, smallTreeRadius);
+      result.smallTrees.push({
+        x: pt.x,
+        z: pt.z,
+        scale: (isPlains ? 1.3 : 1.24) + outerRand() * 0.64,
+        rotationY: outerRand() * Math.PI * 2,
+        colorIndex: outerRand() < 0.48 ? 2 : outerRand() < 0.82 ? 3 : 1,
+        variant: Math.floor(outerRand() * 3),
+        isRecruitment: false,
+      });
+    },
+  );
 
-  // 4. Outer-ring wild apple & mountain sakura accent groves
+  // 2. Outer-ring cypress groves (complementary phase 2.6 keeps conifers & broadleafs naturally woven)
+  const cypressQuota = Math.min(
+    budget.outerCypressesCap,
+    Math.max(0, budget.maxCypresses - result.cypresses.length),
+  );
+  const cypressRadius = 2.8 * scaleSpacing;
+  selectOuterPoints(
+    cypressQuota,
+    3.6,
+    (pt) => sampleEcologicalDensity(pt.x, pt.z, 2.6),
+    (pt) => canopyTreeGrid.isClear(pt.x, pt.z, cypressRadius),
+    (pt) => {
+      canopyTreeGrid.insert(pt.x, pt.z, cypressRadius);
+      result.cypresses.push({
+        x: pt.x,
+        z: pt.z,
+        height: (isPlains ? 9.5 : 10.6) + outerRand() * 7.6,
+        radius: 1.16 + outerRand() * 0.62,
+        leanX: (outerRand() - 0.5) * 0.04,
+        leanZ: (outerRand() - 0.5) * 0.04,
+        colorIndex: outerRand() < 0.58 ? 2 : outerRand() < 0.85 ? 1 : 0,
+        variant: Math.floor(outerRand() * 3),
+        isRecruitment: false,
+      });
+    },
+  );
+
+  // 3. Outer-ring wild apple & mountain sakura accent trees
   const appleQuota = Math.min(
     budget.outerAppleTreesCap,
     Math.max(0, budget.maxAppleTrees - result.appleTrees.length),
   );
-  for (let i = 0; i < appleQuota; i++) {
-    const pt = sampleClusteredOuterPoint(0.72);
-    if (!pt) break;
-    result.appleTrees.push({
-      x: pt.x,
-      z: pt.z,
-      scale: 1.1 + outerRand() * 0.38,
-      rotationY: outerRand() * Math.PI * 2,
-      variant: Math.floor(outerRand() * 3),
-      isRecruitment: false,
-    });
-  }
+  const appleRadius = 3.6 * scaleSpacing;
+  selectOuterPoints(
+    appleQuota,
+    4.5,
+    (pt) => sampleEcologicalDensity(pt.x, pt.z, 3.8),
+    (pt) => canopyTreeGrid.isClear(pt.x, pt.z, appleRadius),
+    (pt) => {
+      canopyTreeGrid.insert(pt.x, pt.z, appleRadius);
+      result.appleTrees.push({
+        x: pt.x,
+        z: pt.z,
+        scale: 1.1 + outerRand() * 0.38,
+        rotationY: outerRand() * Math.PI * 2,
+        variant: Math.floor(outerRand() * 3),
+        isRecruitment: false,
+      });
+    },
+  );
 
   const sakuraQuota = Math.min(
     budget.outerSakuraTreesCap,
     Math.max(0, budget.maxSakuraTrees - result.sakuraTrees.length),
   );
-  for (let i = 0; i < sakuraQuota; i++) {
-    const pt = sampleClusteredOuterPoint(0.72);
-    if (!pt) break;
-    result.sakuraTrees.push({
-      x: pt.x,
-      z: pt.z,
-      scale: 1.16 + outerRand() * 0.42,
-      rotationY: outerRand() * Math.PI * 2,
-      variant: Math.floor(outerRand() * 2),
-      isRecruitment: false,
-    });
-  }
+  const sakuraRadius = 3.6 * scaleSpacing;
+  selectOuterPoints(
+    sakuraQuota,
+    4.5,
+    (pt) => sampleEcologicalDensity(pt.x, pt.z, 5.1),
+    (pt) => canopyTreeGrid.isClear(pt.x, pt.z, sakuraRadius),
+    (pt) => {
+      canopyTreeGrid.insert(pt.x, pt.z, sakuraRadius);
+      result.sakuraTrees.push({
+        x: pt.x,
+        z: pt.z,
+        scale: 1.16 + outerRand() * 0.42,
+        rotationY: outerRand() * Math.PI * 2,
+        variant: Math.floor(outerRand() * 2),
+        isRecruitment: false,
+      });
+    },
+  );
 
-  // 5. Outer-ring seasonal wildflower meadows tucked along sunlit glades & grove margins
+  // 4. Outer-ring woodland bush masses tucked smoothly between canopy trees
+  const bushQuota = Math.min(
+    budget.outerBushesCap,
+    Math.max(0, budget.maxBushes - result.bushes.length),
+  );
+  const bushRadius = 2.8 * scaleSpacing;
+  selectOuterPoints(
+    bushQuota,
+    3.4,
+    (pt) => sampleEcologicalDensity(pt.x, pt.z, 1.2),
+    (pt) => {
+      if (isHighland && groundHeightAt(pt.x, pt.z) > 26 && outerRand() < 0.35) return false;
+      return bushGrid.isClear(pt.x, pt.z, bushRadius) && canopyTreeGrid.isClear(pt.x, pt.z, 1.4, 0.55);
+    },
+    (pt) => {
+      bushGrid.insert(pt.x, pt.z, bushRadius);
+      const baseRadius = (isPlains ? 2.2 : 2.5) + outerRand() * 2.4;
+      const heightFactor = (isPlains ? 0.62 : 0.74) + outerRand() * 0.34;
+      result.bushes.push({
+        x: pt.x,
+        z: pt.z,
+        scaleX: baseRadius * (0.94 + outerRand() * 0.34),
+        scaleY: baseRadius * heightFactor,
+        scaleZ: baseRadius * (0.88 + outerRand() * 0.30),
+        rotationY: outerRand() * Math.PI * 2,
+        colorIndex: outerRand() < 0.45 ? 5 : outerRand() < 0.78 ? 4 : 3,
+        variant: Math.floor(outerRand() * 6),
+        isRecruitment: false,
+      });
+    },
+  );
+
+  // 5. Outer-ring seasonal wildflower meadows favoring sunlit openings between trees & shrubs
   const flowerQuota = Math.min(
     budget.outerFlowersCap,
     Math.max(0, budget.maxFlowers - result.seasonalFlowers.length),
   );
+  const flowerRadius = 2.4 * scaleSpacing;
   const speciesList: SeasonalFlowerSpecies[] = [
     'springRapeseed',
     'summerDaisyBell',
     'autumnCosmos',
     'winterSnowdrop',
   ];
-  for (let i = 0; i < flowerQuota; i++) {
-    const pt = sampleClusteredOuterPoint(0.62);
-    if (!pt) break;
-    result.seasonalFlowers.push({
-      x: pt.x,
-      z: pt.z,
-      scale: 1.18 + outerRand() * 0.62,
-      rotationY: outerRand() * Math.PI * 2,
-      species: speciesList[i % speciesList.length],
-      colorVariant: Math.floor(outerRand() * 3),
-      phenologyOffsetDays: (outerRand() - 0.5) * 18,
-    });
-  }
+  let flowerIdx = 0;
+  selectOuterPoints(
+    flowerQuota,
+    3.5,
+    (pt) => 1.32 - sampleEcologicalDensity(pt.x, pt.z, 0.8) * 0.65,
+    (pt) =>
+      flowerGrid.isClear(pt.x, pt.z, flowerRadius) &&
+      bushGrid.isClear(pt.x, pt.z, 1.0, 0.45) &&
+      canopyTreeGrid.isClear(pt.x, pt.z, 1.0, 0.45),
+    (pt) => {
+      flowerGrid.insert(pt.x, pt.z, flowerRadius);
+      result.seasonalFlowers.push({
+        x: pt.x,
+        z: pt.z,
+        scale: 1.18 + outerRand() * 0.62,
+        rotationY: outerRand() * Math.PI * 2,
+        species: speciesList[flowerIdx % speciesList.length],
+        colorVariant: Math.floor(outerRand() * 3),
+        phenologyOffsetDays: (outerRand() - 0.5) * 18,
+      });
+      flowerIdx++;
+    },
+  );
 
   // Final hard-ceiling enforcement so no terrain preset can ever exceed OOM safety limits
   if (result.bushes.length > budget.maxBushes) result.bushes.length = budget.maxBushes;

@@ -29,13 +29,19 @@ import {
   MAX_TERRAIN_VERTICES,
   MAX_TOTAL_FOLIAGE_INSTANCES,
   MAX_WORLD_GPU_MEMORY_MB,
+  POWER_PROFILE_PRESETS,
   WORLD_AREA_MAX,
   WORLD_AREA_MIN,
   WORLD_AREA_PRESETS,
   clampCameraExplorePose,
   clampWorldAreaMultiplier,
+  computeHorizonSkirtRadius,
+  computePowerProfileConfig,
   computeWorldAreaBudget,
+  generateDistantForestBeltPlacements,
   mapConcentratedAxis,
+  sampleHorizonSkirtPoint,
+  sanitizePowerProfile,
 } from './worldScaleLogic';
 import * as THREE from 'three';
 import {
@@ -61,8 +67,13 @@ import {
   computeSunShadowRig,
   computeMoonPhaseAppearance,
   computeWeatherAtmosphere,
+  computeWeatherSkyCloudProfile,
+  computeUnifiedHorizonMistHex,
+  computeHorizonFogRange,
+  computeParallelViewportCameraPose,
   computeTopDownCameraPose,
   clampTopDownCameraParams,
+  VIEWPOINT_PRESETS,
   TOP_DOWN_PITCH_DEFAULT,
   TOP_DOWN_YAW_DEFAULT,
   TOP_DOWN_ZOOM_DEFAULT,
@@ -112,6 +123,13 @@ import {
   getSakuraTreePerchLocal,
   getSakuraTreeSparrowPerchLocal,
   createSeasonalFlowerClusterGeometry,
+  CLOUD_VARIANT_COUNT,
+  createStorybookCloudGeometry,
+  DISTANT_GROVE_VARIANT_COUNT,
+  createDistantForestGroveGeometry,
+  createHorizonAtmosphereUniforms,
+  HORIZON_SKY_MIST_GLSL,
+  UNIFIED_ATMO_FOG_FRAGMENT_CHUNK,
 } from './storybookModels';
 import {
   FOX_ROAM_BOUNDS,
@@ -180,6 +198,7 @@ import {
   computeAnimalIconEscapeTarget,
   computeDesktopAvoidanceLayout,
   computeSafeCompositionZone,
+  computeScreenSpaceTreeAvoidance,
   computeTreeAvoidanceTransform,
   computeUiSafeMargins,
   evaluateScreenVisibilityAtNdc,
@@ -3900,10 +3919,10 @@ test('world area scaling (1x–4x) expands terrain & outer forest vistas across 
   const b4 = computeWorldAreaBudget(4.0, { isHighland: true });
   const b4Soft = computeWorldAreaBudget(4.0, { isHighland: true, isSoftwareGl: true });
 
-  assert.equal(b1.terrainWidth, 196);
-  assert.equal(b1.terrainDepth, 166);
-  assert.equal(b4.terrainWidth, 392);
-  assert.equal(b4.terrainDepth, 332);
+  assert.equal(b1.terrainWidth, 392);
+  assert.equal(b1.terrainDepth, 332);
+  assert.equal(b4.terrainWidth, 784);
+  assert.equal(b4.terrainDepth, 664);
   assert.ok(b4.areaHectares >= b1.areaHectares * 3.8, '4x world area should cover ~4x hectares');
 
   for (const area of [1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0]) {
@@ -3953,12 +3972,28 @@ test('world area scaling (1x–4x) expands terrain & outer forest vistas across 
     'overlook camera should pull back proportionally at 4x area',
   );
 
-  // 2. Expanded 4x terrain bounds & outer-ring population across all 3 terrain presets
+  // 2. Expanded 1x (4x baseline) and 4x terrain bounds & outer-ring population across all 3 terrain presets
   try {
+    setActiveWorldAreaScale(1.0);
+    assert.equal(WORLD_BOUNDS.maxX, 193);
+    assert.equal(ANIMAL_ROAM_BOUNDS.maxX, 108);
+    for (const preset of ['valley', 'highland', 'plains'] as const) {
+      setActiveTerrainPreset(preset);
+      const layout1 = generateLandscapePlacements(202604, 1337);
+      const outerTrees1 =
+        layout1.cypresses.filter((c) => Math.abs(c.x) > 58 || c.z < -70).length +
+        layout1.smallTrees.filter((t) => Math.abs(t.x) > 58 || t.z < -70).length +
+        layout1.bushes.filter((b) => Math.abs(b.x) > 58 || b.z < -70).length;
+      assert.ok(
+        outerTrees1 >= 900,
+        `${preset} at 1x should already populate dense outer forests across 392x332 footprint, got ${outerTrees1}`,
+      );
+    }
+
     setActiveWorldAreaScale(4.0);
     assert.equal(getActiveWorldAreaScale(), 4.0);
-    assert.ok(WORLD_BOUNDS.maxX >= 180, `4x WORLD_BOUNDS.maxX should expand, got ${WORLD_BOUNDS.maxX}`);
-    assert.ok(ANIMAL_ROAM_BOUNDS.maxX > 56, `4x ANIMAL_ROAM_BOUNDS.maxX should expand, got ${ANIMAL_ROAM_BOUNDS.maxX}`);
+    assert.ok(WORLD_BOUNDS.maxX >= 380, `4x WORLD_BOUNDS.maxX should expand, got ${WORLD_BOUNDS.maxX}`);
+    assert.ok(ANIMAL_ROAM_BOUNDS.maxX >= 180, `4x ANIMAL_ROAM_BOUNDS.maxX should expand, got ${ANIMAL_ROAM_BOUNDS.maxX}`);
 
     for (const preset of ['valley', 'highland', 'plains'] as const) {
       setActiveTerrainPreset(preset);
@@ -3986,10 +4021,10 @@ test('world area scaling (1x–4x) expands terrain & outer forest vistas across 
 
       // Finite elevation across far expanded corners and dry outer placements
       for (const [cx, cz] of [
-        [-165, -165],
-        [165, -165],
-        [-165, 85],
-        [165, 85],
+        [-340, -340],
+        [340, -340],
+        [-340, 220],
+        [340, 220],
       ]) {
         const y = groundHeightAt(cx, cz);
         assert.ok(Number.isFinite(y), `${preset} outer corner (${cx}, ${cz}) height must be finite`);
@@ -4033,10 +4068,10 @@ test('world area scaling (1x–4x) expands terrain & outer forest vistas across 
     setActiveTerrainPreset('valley');
   }
 
-  // Restoring 1.0x returns exact standard world bounds
+  // Restoring 1.0x returns exact 4x-enlarged standard world bounds
   assert.equal(getActiveWorldAreaScale(), 1.0);
-  assert.equal(WORLD_BOUNDS.maxX, 95);
-  assert.equal(ANIMAL_ROAM_BOUNDS.maxX, 54);
+  assert.equal(WORLD_BOUNDS.maxX, 193);
+  assert.equal(ANIMAL_ROAM_BOUNDS.maxX, 108);
 });
 
 test('desktop obstacle sanitization, safe composition zone solver, and Three.js setViewOffset framing work without NaN or out-of-bounds', () => {
@@ -4353,16 +4388,20 @@ test('Controllable top-down aerial camera computes valid spherical poses across 
 
   // Zoom scales viewing distance monotonically and clamps extreme/NaN inputs safely
   const closeZoom = computeTopDownCameraPose(62, 0, 0.65, 'plains', 1.0);
-  const wideZoom = computeTopDownCameraPose(62, 0, 1.65, 'plains', 1.0);
-  assert.ok(wideZoom.distance > closeZoom.distance * 2.2);
+  const wideZoom = computeTopDownCameraPose(62, 0, 4.0, 'plains', 1.0);
+  assert.ok(wideZoom.distance > closeZoom.distance * 5.5);
+
+  const low15 = computeTopDownCameraPose(15, 0, 1.0, 'valley', 1.0);
+  assert.equal(low15.pitchDeg, 15);
+  assert.ok(low15.position[1] < lowPitch.position[1]);
 
   const clamped = clampTopDownCameraParams(120, -45, 9.9);
   assert.equal(clamped.pitchDeg, 85);
   assert.equal(clamped.yawDeg, 315);
-  assert.equal(clamped.zoom, 1.65);
+  assert.equal(clamped.zoom, 4.0);
 
   const clampedLow = clampTopDownCameraParams(10, Number.NaN, 0.1);
-  assert.equal(clampedLow.pitchDeg, 35);
+  assert.equal(clampedLow.pitchDeg, 15);
   assert.equal(clampedLow.yawDeg, TOP_DOWN_YAW_DEFAULT);
   assert.equal(clampedLow.zoom, 0.65);
 
@@ -4526,9 +4565,9 @@ test('Bridge Contract v2 settings sanitization and surface=menubar/wallpaper/bro
     audioEnabled: true,
     audioVolume: -0.4,
   });
-  assert.equal(sanitized.cameraPitchDeg, 35);
+  assert.equal(sanitized.cameraPitchDeg, 15);
   assert.equal(sanitized.cameraYawDeg, 5);
-  assert.equal(sanitized.cameraZoom, 1.65);
+  assert.equal(sanitized.cameraZoom, 4.0);
   assert.equal(sanitized.terrainPreset, 'valley');
   assert.equal(sanitized.autoTerrainPreset, false);
   assert.equal(sanitized.worldAreaScale, 4.0);
@@ -4566,6 +4605,795 @@ test('Bridge Contract v2 settings sanitization and surface=menubar/wallpaper/bro
   assert.equal(detectDesktopSurface('', { platform: 'macos', version: '2.0.0' }), 'wallpaper');
   assert.equal(detectDesktopSurface('', null), 'browser');
   assert.equal(isMenuBarSurface('', null), false);
+});
+
+test('Screen-space tree avoidance resolves oblique pitch canopy parallax and rotated footprint quad accuracy', async () => {
+  const THREE = await import('three');
+  const flatGround = () => 0;
+
+  // 1. Oblique top-down pitch = 45 deg: tall tree (8m) whose root is BELOW the icon rect
+  //    while its canopy projects INTO the icon rect.
+  const cam45 = new THREE.PerspectiveCamera(42, 16 / 9, 0.5, 250);
+  const target = new THREE.Vector3(0, 0, 0);
+  const dist = 42;
+  const pitchRad = (45 * Math.PI) / 180;
+  cam45.position.set(0, Math.sin(pitchRad) * dist, Math.cos(pitchRad) * dist);
+  cam45.lookAt(target);
+  cam45.updateMatrixWorld(true);
+  cam45.updateProjectionMatrix();
+
+  const projUv = (cam: InstanceType<typeof THREE.PerspectiveCamera>) => (x: number, y: number, z: number) => {
+    const v = new THREE.Vector3(x, y, z).project(cam);
+    const { u, v: sv } = ndcToScreenUv(v.x, v.y);
+    return { u, v: sv, inFront: v.z >= -1 && v.z <= 1 };
+  };
+  const unprojGround = (cam: InstanceType<typeof THREE.PerspectiveCamera>) => (u: number, v: number) => {
+    const ndc = new THREE.Vector3(u * 2 - 1, 1 - v * 2, 0.5);
+    ndc.unproject(cam);
+    const dir = ndc.sub(cam.position).normalize();
+    if (dir.y >= -0.02) return null;
+    const t = -cam.position.y / dir.y;
+    if (t <= 0 || !Number.isFinite(t)) return null;
+    return { x: cam.position.x + dir.x * t, z: cam.position.z + dir.z * t };
+  };
+
+  const p45 = projUv(cam45);
+  const u45 = unprojGround(cam45);
+
+  const treeX = 0;
+  const treeZ = 0;
+  const treeHeight = 8.0;
+  const canopyRadius = 1.4;
+  const rootUv = p45(treeX, 0, treeZ);
+  const topUv = p45(treeX, treeHeight * 0.85, treeZ);
+
+  // Place icon box strictly covering the canopy apex, well ABOVE the trunk root on screen
+  const iconRect: DesktopObstacleRect = {
+    id: 'oblique-widget',
+    kind: 'widget',
+    x: topUv.u - 0.04,
+    y: topUv.v - 0.04,
+    width: 0.08,
+    height: Math.max(0.05, Math.min(0.09, (rootUv.v - topUv.v) * 0.65)),
+  };
+  assert.ok(rootUv.v > iconRect.y + iconRect.height, 'test setup: root must sit below icon box');
+
+  const avoidRes = computeScreenSpaceTreeAvoidance({
+    baseX: treeX,
+    baseY: 0,
+    baseZ: treeZ,
+    treeHeight,
+    canopyRadius,
+    obstacles: [iconRect],
+    projectWorldToUv: p45,
+    unprojectUvToGround: u45,
+    groundHeightAt: flatGround,
+    maxPushDistance: 12,
+  });
+
+  assert.equal(avoidRes.affected, true, 'tall tree canopy parallax inside icon must trigger avoidance');
+  if (!avoidRes.hidden && avoidRes.scaleFactor > 0.5) {
+    const nx = treeX + avoidRes.offsetX;
+    const nz = treeZ + avoidRes.offsetZ;
+    const movedTop = p45(nx, treeHeight * 0.96, nz);
+    const movedRoot = p45(nx, 0, nz);
+    const insideIcon = (pt: { u: number; v: number }) =>
+      pt.u > iconRect.x &&
+      pt.u < iconRect.x + iconRect.width &&
+      pt.v > iconRect.y &&
+      pt.v < iconRect.y + iconRect.height;
+    assert.equal(insideIcon(movedTop), false, 'moved canopy apex must be completely outside icon rect');
+    assert.equal(insideIcon(movedRoot), false, 'moved trunk root must be completely outside icon rect');
+  }
+
+  // 2. Rotated yaw = 45 deg: projected footprint produces a 4-vertex quad,
+  //    and AABB diagonal corner outside the rotated quad is NOT falsely flagged as occluded.
+  const camYaw45 = new THREE.PerspectiveCamera(42, 16 / 9, 0.5, 250);
+  const yawRad = (45 * Math.PI) / 180;
+  const pitchRad62 = (62 * Math.PI) / 180;
+  const horiz = Math.cos(pitchRad62) * 38;
+  camYaw45.position.set(Math.sin(yawRad) * horiz, Math.sin(pitchRad62) * 38, Math.cos(yawRad) * horiz);
+  camYaw45.lookAt(0, 0, 0);
+  camYaw45.updateMatrixWorld(true);
+  camYaw45.updateProjectionMatrix();
+
+  const uYaw45 = unprojGround(camYaw45);
+  const wideWidget: DesktopObstacleRect = {
+    id: 'rotated-widget',
+    kind: 'widget',
+    x: 0.36,
+    y: 0.44,
+    width: 0.28,
+    height: 0.08,
+  };
+  const fps = projectDesktopObstaclesToWorldFootprints([wideWidget], uYaw45);
+  assert.equal(fps.length, 1);
+  const fp = fps[0];
+  assert.ok(fp.quad && fp.quad.length === 4, 'rotated projection must store 4-vertex ground quad');
+
+  // Center of footprint must be inside
+  assert.equal(evaluateWorldPointIconClearance(fp.x, fp.z, fps, 0.35).insideFootprint, true);
+
+  // One of the AABB corners (minX, minZ) or (maxX, minZ) lies well outside the slender rotated quad
+  const xs = fp.quad!.map((p) => p.x);
+  const zs = fp.quad!.map((p) => p.z);
+  const aabbCorners = [
+    { x: Math.min(...xs), z: Math.min(...zs) },
+    { x: Math.max(...xs), z: Math.min(...zs) },
+    { x: Math.max(...xs), z: Math.max(...zs) },
+    { x: Math.min(...xs), z: Math.max(...zs) },
+  ];
+  const clearCorners = aabbCorners.filter(
+    (pt) => !evaluateWorldPointIconClearance(pt.x, pt.z, fps, 0.35).insideFootprint,
+  );
+  assert.ok(
+    clearCorners.length >= 2,
+    `rotated quad should not falsely block AABB diagonal corners (clear=${clearCorners.length})`,
+  );
+});
+
+test('Multi-screen setViewOffset panoramic stitching and ecosystem-sync bridge messages', async () => {
+  const THREE = await import('three');
+
+  // 1. Dual 1920x1080 side-by-side stitched panoramic cameras
+  const fullW = 3840;
+  const fullH = 1080;
+  const aspect = fullW / fullH;
+  const camLeft = new THREE.PerspectiveCamera(34, aspect, 0.5, 300);
+  const camRight = new THREE.PerspectiveCamera(34, aspect, 0.5, 300);
+  camLeft.position.set(0, 32, 22);
+  camLeft.lookAt(0, 0, 0);
+  camRight.position.copy(camLeft.position);
+  camRight.quaternion.copy(camLeft.quaternion);
+
+  camLeft.setViewOffset(fullW, fullH, 0, 0, 1920, 1080);
+  camRight.setViewOffset(fullW, fullH, 1920, 0, 1920, 1080);
+  camLeft.updateMatrixWorld(true);
+  camRight.updateMatrixWorld(true);
+
+  const hitGround = (cam: InstanceType<typeof THREE.PerspectiveCamera>, ndcX: number, ndcY: number) => {
+    const pt = new THREE.Vector3(ndcX, ndcY, 0.5).unproject(cam);
+    const dir = pt.sub(cam.position).normalize();
+    const t = -cam.position.y / dir.y;
+    return {
+      x: cam.position.x + dir.x * t,
+      z: cam.position.z + dir.z * t,
+    };
+  };
+
+  // Right edge of left screen (ndcX = +1) must meet left edge of right screen (ndcX = -1) seamlessly
+  const leftSeam = hitGround(camLeft, 1.0, 0.0);
+  const rightSeam = hitGround(camRight, -1.0, 0.0);
+  assert.ok(
+    Math.hypot(leftSeam.x - rightSeam.x, leftSeam.z - rightSeam.z) < 1e-4,
+    `dual-display seam mismatch: left=(${leftSeam.x}, ${leftSeam.z}) right=(${rightSeam.x}, ${rightSeam.z})`,
+  );
+
+  // 2. parseHostToWebMessage supports desktop-viewport and ecosystem-sync
+  const vpMsg = parseHostToWebMessage({
+    type: 'desktop-viewport',
+    payload: {
+      screenKey: 'display-2',
+      isPrimary: false,
+      screenCount: 2,
+      fullWidth: 3840,
+      fullHeight: 1320,
+      offsetX: 1920,
+      offsetY: 240,
+      width: 1920,
+      height: 1080,
+    },
+  });
+  assert.ok(vpMsg !== null && vpMsg.type === 'desktop-viewport');
+  assert.equal(vpMsg.payload.screenCount, 2);
+  assert.equal(vpMsg.payload.offsetX, 1920);
+  assert.equal(vpMsg.payload.offsetY, 240);
+
+  const pose = { x: 2.0, z: -1.5, yaw: 0.4, activity: 'walk', gaitPhase: 1.2 };
+  const ecoMsg = parseHostToWebMessage({
+    type: 'ecosystem-sync',
+    payload: {
+      elapsed: 10.5,
+      worldDay: 354.0,
+      windPhase: 3.1,
+      snowDepth: 0.05,
+      pondWaterDelta: 0.01,
+      pondOverflow: 0.0,
+      fox: pose,
+      deer: pose,
+      rabbits: [pose],
+      sparrows: [{ ...pose, y: 7.5 }],
+      owls: [{ ...pose, y: 9.0 }],
+      hedgehogs: [pose],
+    },
+  });
+  assert.ok(ecoMsg !== null && ecoMsg.type === 'ecosystem-sync');
+  assert.equal(ecoMsg.payload.worldDay, 354.0);
+  assert.equal(ecoMsg.payload.sparrows[0].y, 7.5);
+});
+
+test('Seamless horizon skirt and sky dome cover 4x zoom at 15-degree low pitch without exposing map edges', () => {
+  for (const area of [1.0, 2.0, 4.0]) {
+    const budget = computeWorldAreaBudget(area, { isHighland: area === 4.0 });
+    assert.ok(budget.skyRadius >= 920, `area ${area}x skyRadius should be >= 920`);
+    assert.ok(budget.cameraFar > budget.skyRadius, `area ${area}x cameraFar must clear sky dome`);
+    assert.ok(
+      budget.estimatedGpuMemoryMB <= MAX_WORLD_GPU_MEMORY_MB,
+      `area ${area}x memory ${budget.estimatedGpuMemoryMB}MB must remain <= ${MAX_WORLD_GPU_MEMORY_MB}MB`,
+    );
+
+    const outerRadius = computeHorizonSkirtRadius(budget.skyRadius);
+    const pose4x15 = computeTopDownCameraPose(15, 0, 4.0, 'valley', area, 3840 / 1080);
+    // Skirt radius must comfortably exceed 4x low-pitch camera distance across dual displays
+    assert.ok(
+      outerRadius > pose4x15.distance * 2.2,
+      `skirt outerRadius (${outerRadius}) must far exceed 4x/15deg camera distance (${pose4x15.distance})`,
+    );
+
+    const innerSample = sampleHorizonSkirtPoint(
+      0.25,
+      0.0,
+      budget.terrainWidth * 0.5,
+      budget.terrainDepth * 0.5,
+      budget.terrainCenterZ,
+      outerRadius,
+      'valley',
+      () => 4.2,
+    );
+    const outerSample = sampleHorizonSkirtPoint(
+      0.25,
+      1.0,
+      budget.terrainWidth * 0.5,
+      budget.terrainDepth * 0.5,
+      budget.terrainCenterZ,
+      outerRadius,
+      'valley',
+      () => 4.2,
+    );
+
+    assert.ok(Number.isFinite(innerSample.x) && Number.isFinite(innerSample.y) && Number.isFinite(innerSample.z));
+    assert.ok(Number.isFinite(outerSample.x) && Number.isFinite(outerSample.y) && Number.isFinite(outerSample.z));
+    const outerDist = Math.hypot(outerSample.x, outerSample.z - budget.terrainCenterZ);
+    assert.ok(Math.abs(outerDist - outerRadius) < 1e-4, 'outer skirt ring must be circular at outerRadius');
+  }
+});
+
+test('Weather-synced sky and cloud profiles plus 3D storybook cloud geometries', () => {
+  const sunny = computeWeatherSkyCloudProfile({ weather: 'sunny', timeOfDay: 'day', sunElevationDeg: 48, cloudCoverPct: 12 });
+  const sunnyCloudy = computeWeatherSkyCloudProfile({ weather: 'sunny', timeOfDay: 'day', sunElevationDeg: 48, cloudCoverPct: 80 });
+  const cloudy = computeWeatherSkyCloudProfile({ weather: 'cloudy', timeOfDay: 'day', sunElevationDeg: 48 });
+  const rain = computeWeatherSkyCloudProfile({ weather: 'rain', timeOfDay: 'day', sunElevationDeg: 48, rainIntensity: 1.5 });
+  const snow = computeWeatherSkyCloudProfile({ weather: 'snow', timeOfDay: 'day', sunElevationDeg: 48, snowIntensity: 1.2 });
+  const fog = computeWeatherSkyCloudProfile({ weather: 'fog', timeOfDay: 'day', sunElevationDeg: 48 });
+  const nightClear = computeWeatherSkyCloudProfile({ weather: 'sunny', timeOfDay: 'night', sunElevationDeg: 25, moonPhase: 0.5 });
+  const nightRain = computeWeatherSkyCloudProfile({ weather: 'rain', timeOfDay: 'night', sunElevationDeg: 25, rainIntensity: 1.4 });
+
+  // Cloud coverage & active puff density match weather severity
+  assert.ok(rain.cloudCoverage > cloudy.cloudCoverage);
+  assert.ok(cloudy.cloudCoverage > sunny.cloudCoverage);
+  assert.ok(sunnyCloudy.cloudCoverage > sunny.cloudCoverage, 'real cloudCoverPct must enrich sunny skies');
+  assert.ok(rain.activePuffCount > cloudy.activePuffCount && cloudy.activePuffCount > sunny.activePuffCount);
+  assert.ok(snow.activePuffCount >= cloudy.activePuffCount);
+  assert.ok(rain.cloudAltitudeScale < sunny.cloudAltitudeScale, 'rain clouds sit lower than fair-weather cumulus');
+  assert.ok(fog.cloudAltitudeScale < sunny.cloudAltitudeScale, 'fog layers sit low');
+  assert.ok(fog.cloudSoftness > sunny.cloudSoftness, 'fog clouds render softer than sunny cumulus');
+  assert.ok(nightClear.cloudCoverage < nightRain.cloudCoverage);
+  assert.ok(nightClear.activePuffCount < nightRain.activePuffCount);
+
+  // Cloud puff scales stay well-proportioned across all weather & day/night profiles
+  for (const profile of [sunny, sunnyCloudy, cloudy, rain, snow, fog, nightClear, nightRain]) {
+    assert.ok(
+      profile.puffScaleXZ <= 1.25 && profile.puffScaleY <= 1.0,
+      `cloud puff scales must remain balanced, got XZ=${profile.puffScaleXZ}, Y=${profile.puffScaleY}`,
+    );
+  }
+
+  // All 3 procedural 3D storybook cloud variants produce valid indexed geometries with aCloudHeight
+  assert.equal(CLOUD_VARIANT_COUNT, 3);
+  for (let v = 0; v < CLOUD_VARIANT_COUNT; v++) {
+    const geo = createStorybookCloudGeometry(v);
+    const pos = geo.attributes.position;
+    const norm = geo.attributes.normal;
+    const height = geo.attributes.aCloudHeight;
+    assert.ok(pos && pos.count >= 120, `cloud variant ${v} should have detailed vertices`);
+    assert.ok(norm && norm.count === pos.count);
+    assert.ok(height && height.count === pos.count, `cloud variant ${v} must expose aCloudHeight`);
+    for (let i = 0; i < pos.count; i++) {
+      assert.ok(Number.isFinite(pos.getX(i)) && Number.isFinite(pos.getY(i)) && Number.isFinite(pos.getZ(i)));
+      assert.ok(height.getX(i) >= 0 && height.getX(i) <= 1);
+    }
+    geo.dispose();
+  }
+});
+
+test('Parallel multi-viewpoint camera keeps viewing rays strictly parallel and shifts with custom viewpoint offsets', () => {
+  assert.ok(VIEWPOINT_PRESETS.length >= 4);
+
+  const basePose = computeTopDownCameraPose(58, 30, 1.2, 'valley', 1.0, 16 / 9, { x: 18, z: -12 });
+  const baseOriginPose = computeTopDownCameraPose(58, 30, 1.2, 'valley', 1.0, 16 / 9, { x: 0, z: 0 });
+  assert.ok(Math.abs(basePose.target[0] - (baseOriginPose.target[0] + 18)) < 1e-4);
+  assert.ok(Math.abs(basePose.target[2] - (baseOriginPose.target[2] - 12)) < 1e-4);
+
+  const leftPose = computeParallelViewportCameraPose(
+    basePose,
+    { offsetX: 0, offsetY: 0, width: 1920, height: 1080 },
+    3840,
+    1080,
+  );
+  const rightPose = computeParallelViewportCameraPose(
+    basePose,
+    { offsetX: 1920, offsetY: 0, width: 1920, height: 1080 },
+    3840,
+    1080,
+  );
+
+  // Viewing ray vectors (target - position) must match strictly (zero perspective convergence / distortion)
+  const leftDir = [
+    leftPose.target[0] - leftPose.position[0],
+    leftPose.target[1] - leftPose.position[1],
+    leftPose.target[2] - leftPose.position[2],
+  ];
+  const rightDir = [
+    rightPose.target[0] - rightPose.position[0],
+    rightPose.target[1] - rightPose.position[1],
+    rightPose.target[2] - rightPose.position[2],
+  ];
+  for (let i = 0; i < 3; i++) {
+    assert.ok(Math.abs(leftDir[i] - rightDir[i]) < 1e-6, 'parallel viewpoints must share identical viewing ray');
+  }
+
+  // Right screen must sit horizontally separated from left screen in camera-right direction
+  const sep = Math.hypot(rightPose.target[0] - leftPose.target[0], rightPose.target[2] - leftPose.target[2]);
+  assert.ok(sep > 20, `expected generous horizontal separation between dual parallel viewpoints, got ${sep}`);
+
+  // Heterogenous side-by-side monitors (e.g. 1512x982 MacBook bottom-aligned + 3440x1440 ultrawide)
+  // must keep identical altitude, fov, distance, pitch, yaw, and Z-depth plane even over steep hills
+  const steepHill = (x: number) => 4.0 + Math.max(0, x) * 0.4;
+  const heteroBase = computeTopDownCameraPose(22, 0, 1.5, 'valley', 1.0, 16 / 9);
+  const macbookPose = computeParallelViewportCameraPose(
+    heteroBase,
+    { offsetX: 0, offsetY: 458, width: 1512, height: 982 },
+    4952,
+    1440,
+    steepHill,
+  );
+  const ultrawidePose = computeParallelViewportCameraPose(
+    heteroBase,
+    { offsetX: 1512, offsetY: 0, width: 3440, height: 1440 },
+    4952,
+    1440,
+    steepHill,
+  );
+  assert.equal(macbookPose.fov, ultrawidePose.fov);
+  assert.equal(macbookPose.distance, ultrawidePose.distance);
+  assert.equal(macbookPose.pitchDeg, ultrawidePose.pitchDeg);
+  assert.equal(macbookPose.yawDeg, ultrawidePose.yawDeg);
+  assert.ok(Math.abs(macbookPose.position[1] - ultrawidePose.position[1]) < 1e-6, 'camera altitude must match across screens');
+  assert.ok(Math.abs(macbookPose.target[1] - ultrawidePose.target[1]) < 1e-6, 'target altitude must match across screens');
+  assert.ok(Math.abs(macbookPose.target[2] - ultrawidePose.target[2]) < 1e-6, 'side-by-side monitors of different heights must stay on the same Z depth line');
+
+  // Truly vertically-stacked monitors still shift along depth axis
+  const topStack = computeParallelViewportCameraPose(
+    heteroBase,
+    { offsetX: 0, offsetY: 0, width: 1920, height: 1080 },
+    1920,
+    2160,
+  );
+  const bottomStack = computeParallelViewportCameraPose(
+    heteroBase,
+    { offsetX: 0, offsetY: 1080, width: 1920, height: 1080 },
+    1920,
+    2160,
+  );
+  assert.ok(
+    Math.abs(bottomStack.target[2] - topStack.target[2]) > 20,
+    'vertically stacked displays should separate along camera-down depth axis',
+  );
+
+  // Settings sanitization handles cameraViewMode and clamps viewpointX/Z
+  const s = sanitizeDesktopSettings({
+    cameraViewMode: 'single',
+    viewpointX: -220,
+    viewpointZ: 199,
+  });
+  assert.equal(s.cameraViewMode, 'single');
+  assert.equal(s.viewpointX, -140);
+  assert.equal(s.viewpointZ, 140);
+
+  const fallback = sanitizeDesktopSettings({
+    cameraViewMode: 'invalid' as unknown as 'parallel',
+    viewpointX: Number.NaN,
+    viewpointZ: Number.POSITIVE_INFINITY,
+  });
+  assert.equal(fallback.cameraViewMode, 'parallel');
+  assert.equal(fallback.viewpointX, 0);
+  assert.equal(fallback.viewpointZ, 0);
+});
+
+test('plant distribution avoids over-clustering with balanced quadrants and minimum tree/bush spacing across 1x and 4x', () => {
+  try {
+    for (const area of [1.0, 4.0] as const) {
+      setActiveWorldAreaScale(area);
+      const minTreeDistReq = area === 1.0 ? 5.0 : 7.0;
+
+      for (const preset of ['valley', 'highland', 'plains'] as const) {
+        setActiveTerrainPreset(preset);
+        const budget = computeWorldAreaBudget(area, { isHighland: preset === 'highland' });
+        const layout = generateLandscapePlacements(202604, 1337);
+
+        const isOuter = (x: number, z: number) => Math.abs(x) > 62 || z < -76;
+        const outerTrees = [
+          ...layout.cypresses.filter((p) => isOuter(p.x, p.z)),
+          ...layout.smallTrees.filter((p) => isOuter(p.x, p.z)),
+          ...layout.appleTrees.filter((p) => isOuter(p.x, p.z)),
+          ...layout.sakuraTrees.filter((p) => isOuter(p.x, p.z)),
+        ];
+        const outerBushes = layout.bushes.filter((p) => isOuter(p.x, p.z));
+
+        // 1. Minimum outer canopy tree spacing
+        let minTreeDist = Infinity;
+        for (let i = 0; i < outerTrees.length; i++) {
+          const a = outerTrees[i];
+          for (let j = i + 1; j < outerTrees.length; j++) {
+            const b = outerTrees[j];
+            const d = Math.hypot(a.x - b.x, a.z - b.z);
+            if (d < minTreeDist) minTreeDist = d;
+          }
+        }
+        assert.ok(
+          minTreeDist >= minTreeDistReq,
+          `${preset} ${area}x outer canopy trees too close: minDist=${minTreeDist.toFixed(2)} < ${minTreeDistReq}`,
+        );
+
+        // 2. Minimum outer bush spacing at 1x
+        if (area === 1.0) {
+          let minBushDist = Infinity;
+          for (let i = 0; i < outerBushes.length; i++) {
+            const a = outerBushes[i];
+            for (let j = i + 1; j < outerBushes.length; j++) {
+              const b = outerBushes[j];
+              const d = Math.hypot(a.x - b.x, a.z - b.z);
+              if (d < minBushDist) minBushDist = d;
+            }
+          }
+          assert.ok(
+            minBushDist >= 5.0,
+            `${preset} 1x outer bushes too close: minDist=${minBushDist.toFixed(2)} < 5.0`,
+          );
+        }
+
+        // 3. Balanced 4 quadrants around (0, terrainCenterZ)
+        const allOuter = [...outerTrees, ...outerBushes];
+        const q = [0, 0, 0, 0];
+        for (const p of allOuter) {
+          const qx = p.x >= 0 ? 1 : 0;
+          const qz = p.z >= budget.terrainCenterZ ? 2 : 0;
+          q[qx + qz]++;
+        }
+        const qMin = Math.min(...q);
+        const qMax = Math.max(...q);
+        assert.ok(
+          qMin > 0 && qMax / qMin <= 1.65,
+          `${preset} ${area}x quadrants imbalanced: ${JSON.stringify(q)} (ratio=${(qMax / Math.max(1, qMin)).toFixed(2)})`,
+        );
+
+        // 4. Anti-clumping cell peak cap at 1x (40m x 40m buckets)
+        if (area === 1.0) {
+          const buckets = new Map<string, number>();
+          for (const p of allOuter) {
+            const key = `${Math.floor(p.x / 40)},${Math.floor(p.z / 40)}`;
+            buckets.set(key, (buckets.get(key) ?? 0) + 1);
+          }
+          let maxBucket = 0;
+          for (const count of buckets.values()) {
+            if (count > maxBucket) maxBucket = count;
+          }
+          assert.ok(
+            maxBucket <= 46,
+            `${preset} 1x 40x40m bucket peak too dense: ${maxBucket} > 46`,
+          );
+        }
+
+        // 5. Core non-hero cypresses never stack on top of each other (no dist < 1.5m)
+        const coreCypresses = layout.cypresses.filter((p) => !isOuter(p.x, p.z));
+        let minCoreCypDist = Infinity;
+        for (let i = 0; i < coreCypresses.length; i++) {
+          for (let j = i + 1; j < coreCypresses.length; j++) {
+            const d = Math.hypot(
+              coreCypresses[i].x - coreCypresses[j].x,
+              coreCypresses[i].z - coreCypresses[j].z,
+            );
+            if (d < minCoreCypDist) minCoreCypDist = d;
+          }
+        }
+        assert.ok(
+          minCoreCypDist >= 1.5,
+          `${preset} ${area}x core cypresses stacked too closely: minDist=${minCoreCypDist.toFixed(2)}`,
+        );
+      }
+    }
+  } finally {
+    setActiveWorldAreaScale(1.0);
+    setActiveTerrainPreset('valley');
+  }
+});
+
+test('Unified horizon mist, pitch-aware aerial fog, smooth skirt rim taper, and 3D distant forest belt seamlessly fuse forest into sky', () => {
+  const rgbDist = (a: number, b: number) => {
+    const dr = ((a >> 16) & 255) - ((b >> 16) & 255);
+    const dg = ((a >> 8) & 255) - ((b >> 8) & 255);
+    const db = (a & 255) - (b & 255);
+    return Math.hypot(dr, dg, db);
+  };
+  const luma = (hex: number) =>
+    (((hex >> 16) & 255) * 0.299 + ((hex >> 8) & 255) * 0.587 + (hex & 255) * 0.114) / 255;
+
+  // 1. Unified horizon mist keeps sky horizon & scene fog tightly locked across all weather/day/night modes
+  const weathers = ['sunny', 'cloudy', 'rain', 'snow', 'fog'] as const;
+  for (const weather of weathers) {
+    for (const timeOfDay of ['day', 'night'] as const) {
+      for (const sunElev of [16, 48]) {
+        const atmo = computeWeatherAtmosphere(weather, sunElev, 318, timeOfDay, 0.5);
+        const skyCloud = computeWeatherSkyCloudProfile({
+          weather,
+          timeOfDay,
+          sunElevationDeg: sunElev,
+          moonPhase: 0.5,
+        });
+        const unified = computeUnifiedHorizonMistHex(atmo, skyCloud);
+        assert.ok(
+          Number.isInteger(unified.horizonBaseHex) &&
+            unified.horizonBaseHex >= 0 &&
+            unified.horizonBaseHex <= 0xffffff,
+        );
+        assert.ok(
+          Number.isInteger(unified.ambientFogHex) &&
+            unified.ambientFogHex >= 0 &&
+            unified.ambientFogHex <= 0xffffff,
+        );
+        // Horizon sky base and ambient fog stay tightly aligned with zero harsh hue/luma discontinuity
+        const delta = rgbDist(unified.horizonBaseHex, unified.ambientFogHex);
+        assert.ok(
+          delta <= 26,
+          `${weather}/${timeOfDay}/elev${sunElev} horizon-to-fog delta too large: ${delta.toFixed(1)}`,
+        );
+      }
+    }
+    const dayMist = computeUnifiedHorizonMistHex(
+      computeWeatherAtmosphere(weather, 48, 318, 'day', 0.5),
+      computeWeatherSkyCloudProfile({ weather, timeOfDay: 'day', sunElevationDeg: 48 }),
+    );
+    const nightMist = computeUnifiedHorizonMistHex(
+      computeWeatherAtmosphere(weather, 25, 318, 'night', 0.5),
+      computeWeatherSkyCloudProfile({ weather, timeOfDay: 'night', sunElevationDeg: 25 }),
+    );
+    assert.ok(
+      luma(nightMist.horizonBaseHex) < luma(dayMist.horizonBaseHex) * 0.55,
+      `${weather} night horizon mist must remain much darker than daytime`,
+    );
+  }
+
+  // 2. Pitch-aware & weather-aware fog range keeps top-down views crisp while melting low-pitch horizons inside skirt
+  const budget1x = computeWorldAreaBudget(1.0);
+  const outer1x = computeHorizonSkirtRadius(budget1x.skyRadius);
+  const sunnyAtmo = computeWeatherAtmosphere('sunny', 48, 318, 'day');
+  const rainAtmo = computeWeatherAtmosphere('rain', 48, 318, 'day');
+  const fogAtmo = computeWeatherAtmosphere('fog', 48, 318, 'day');
+
+  const topDown4x = computeHorizonFogRange({
+    weather: 'sunny',
+    baseFogNear: sunnyAtmo.fogNear,
+    baseFogFar: sunnyAtmo.fogFar,
+    fogNearScale: budget1x.fogNearScale,
+    fogFarScale: budget1x.fogFarScale,
+    rainIntensity: 1.0,
+    snowIntensity: 1.0,
+    cameraDistance: 114,
+    cameraPitchDeg: 75,
+    skyRadius: budget1x.skyRadius,
+  });
+  assert.ok(
+    topDown4x.fogNear > 114,
+    `steep 75deg top-down fogNear (${topDown4x.fogNear}) must stay past camera distance (114) for crisp foliage`,
+  );
+
+  const lowPitchSunny = computeHorizonFogRange({
+    weather: 'sunny',
+    baseFogNear: sunnyAtmo.fogNear,
+    baseFogFar: sunnyAtmo.fogFar,
+    fogNearScale: budget1x.fogNearScale,
+    fogFarScale: budget1x.fogFarScale,
+    rainIntensity: 1.0,
+    snowIntensity: 1.0,
+    cameraDistance: 28.5,
+    cameraPitchDeg: 15,
+    skyRadius: budget1x.skyRadius,
+  });
+  const lowPitchRain = computeHorizonFogRange({
+    weather: 'rain',
+    baseFogNear: rainAtmo.fogNear,
+    baseFogFar: rainAtmo.fogFar,
+    fogNearScale: budget1x.fogNearScale,
+    fogFarScale: budget1x.fogFarScale,
+    rainIntensity: 1.2,
+    snowIntensity: 1.0,
+    cameraDistance: 28.5,
+    cameraPitchDeg: 15,
+    skyRadius: budget1x.skyRadius,
+  });
+  const lowPitchFog = computeHorizonFogRange({
+    weather: 'fog',
+    baseFogNear: fogAtmo.fogNear,
+    baseFogFar: fogAtmo.fogFar,
+    fogNearScale: budget1x.fogNearScale,
+    fogFarScale: budget1x.fogFarScale,
+    rainIntensity: 1.0,
+    snowIntensity: 1.0,
+    cameraDistance: 28.5,
+    cameraPitchDeg: 15,
+    skyRadius: budget1x.skyRadius,
+  });
+  assert.ok(lowPitchSunny.fogFar - lowPitchSunny.fogNear >= 180, 'sunny oblique view needs deep layered aerial span');
+  assert.ok(lowPitchSunny.fogFar <= outer1x * 0.62, 'sunny oblique fogFar must dissolve well inside skirt rim');
+  assert.ok(lowPitchFog.fogFar < lowPitchRain.fogFar && lowPitchRain.fogFar < lowPitchSunny.fogFar);
+
+  // Edge case: non-finite inputs remain safe and bounded
+  const nanFog = computeHorizonFogRange({
+    weather: 'sunny',
+    baseFogNear: 56,
+    baseFogFar: 152,
+    fogNearScale: 1.25,
+    fogFarScale: 1.45,
+    rainIntensity: Number.NaN,
+    snowIntensity: Number.NaN,
+    cameraDistance: Number.NaN,
+    cameraPitchDeg: Number.NaN,
+    skyRadius: Number.NaN,
+  });
+  assert.ok(Number.isFinite(nanFog.fogNear) && Number.isFinite(nanFog.fogFar));
+  assert.ok(nanFog.fogNear >= 14 && nanFog.fogFar >= nanFog.fogNear + 48);
+
+  // 3. Horizon skirt outer rim (t = 1.0) tapers smoothly to a flat horizon plane (zero spiky rim artifacts)
+  for (const preset of ['valley', 'highland', 'plains'] as const) {
+    let minOuterY = Infinity;
+    let maxOuterY = -Infinity;
+    for (let i = 0; i < 32; i++) {
+      const s = i / 32;
+      const pt = sampleHorizonSkirtPoint(
+        s,
+        1.0,
+        budget1x.terrainWidth * 0.5,
+        budget1x.terrainDepth * 0.5,
+        budget1x.terrainCenterZ,
+        outer1x,
+        preset,
+        () => 5.0,
+      );
+      minOuterY = Math.min(minOuterY, pt.y);
+      maxOuterY = Math.max(maxOuterY, pt.y);
+    }
+    assert.ok(
+      maxOuterY - minOuterY < 0.05,
+      `${preset} outer horizon skirt rim should flatten smoothly into horizon plane, got delta ${(maxOuterY - minOuterY).toFixed(3)}`,
+    );
+  }
+
+  // 4. 3D Distant forest canopy belt covers all 4 horizon sectors organically & builds valid low-poly geometry
+  for (const preset of ['valley', 'highland', 'plains'] as const) {
+    const belt = generateDistantForestBeltPlacements({
+      halfW: budget1x.terrainWidth * 0.5,
+      halfD: budget1x.terrainDepth * 0.5,
+      centerZ: budget1x.terrainCenterZ,
+      outerRadius: outer1x,
+      terrainPreset: preset,
+      linearScale: budget1x.linearScale,
+      sampleBaseHeight: () => 5.0,
+      seed: 202607,
+    });
+    const beltSoft = generateDistantForestBeltPlacements({
+      halfW: budget1x.terrainWidth * 0.5,
+      halfD: budget1x.terrainDepth * 0.5,
+      centerZ: budget1x.terrainCenterZ,
+      outerRadius: outer1x,
+      terrainPreset: preset,
+      linearScale: budget1x.linearScale,
+      sampleBaseHeight: () => 5.0,
+      seed: 202607,
+      isSoftwareGl: true,
+    });
+    assert.ok(belt.length >= 450 && belt.length <= 950, `${preset} distant forest belt count unexpected: ${belt.length}`);
+    assert.ok(beltSoft.length < belt.length, 'software WebGL distant belt should use lighter instance count');
+
+    const sectors = [0, 0, 0, 0];
+    let minT = Infinity;
+    let maxT = -Infinity;
+    for (const g of belt) {
+      assert.ok(Number.isFinite(g.x) && Number.isFinite(g.y) && Number.isFinite(g.z));
+      assert.ok(g.scaleX > 2 && g.scaleY > 2 && g.scaleZ > 2);
+      assert.ok(g.radialT > 0 && g.radialT < 0.40);
+      minT = Math.min(minT, g.radialT);
+      maxT = Math.max(maxT, g.radialT);
+      const sx = g.x >= 0 ? 1 : 0;
+      const sz = g.z >= budget1x.terrainCenterZ ? 2 : 0;
+      sectors[sx + sz]++;
+    }
+    assert.ok(Math.min(...sectors) >= 60, `${preset} distant forest belt must cover all 4 horizon sectors: ${JSON.stringify(sectors)}`);
+    assert.ok(maxT - minT > 0.16, 'distant forest belt must span a deep organic transition band');
+  }
+
+  assert.equal(DISTANT_GROVE_VARIANT_COUNT, 2);
+  for (let v = 0; v < DISTANT_GROVE_VARIANT_COUNT; v++) {
+    const geo = createDistantForestGroveGeometry(v);
+    const pos = geo.attributes.position;
+    const norm = geo.attributes.normal;
+    const ch = geo.attributes.aCanopyHeight;
+    assert.ok(pos && pos.count >= 100 && pos.count <= 400, `grove variant ${v} vertex count should be lightweight`);
+    assert.ok(norm && norm.count === pos.count);
+    assert.ok(ch && ch.count === pos.count);
+    for (let i = 0; i < pos.count; i++) {
+      assert.ok(Number.isFinite(pos.getX(i)) && Number.isFinite(pos.getY(i)) && Number.isFinite(pos.getZ(i)));
+      assert.ok(ch.getX(i) >= 0 && ch.getX(i) <= 1);
+      assert.ok(norm.getY(i) >= -0.25, 'distant canopy normals should be softly upward-biased');
+    }
+    geo.dispose();
+  }
+
+  // 5. Verify upward (+Y) outward winding on all 4 edges of the horizon skirt mesh & unified monotonic sky-fog uniforms
+  const halfW = budget1x.terrainWidth * 0.5;
+  const halfD = budget1x.terrainDepth * 0.5;
+  const centerZ = budget1x.terrainCenterZ;
+  for (const s of [0.125, 0.375, 0.625, 0.875]) {
+    const pA = sampleHorizonSkirtPoint(s, 0.25, halfW, halfD, centerZ, outer1x, 'plains', () => 5.0);
+    const pB = sampleHorizonSkirtPoint(s + 0.01, 0.25, halfW, halfD, centerZ, outer1x, 'plains', () => 5.0);
+    const pD = sampleHorizonSkirtPoint(s, 0.35, halfW, halfD, centerZ, outer1x, 'plains', () => 5.0);
+    // Triangle (a, d, b) cross product: (d - a) x (b - a) must point upward (+Y)
+    const adx = pD.x - pA.x;
+    const ady = pD.y - pA.y;
+    const adz = pD.z - pA.z;
+    const abx = pB.x - pA.x;
+    const aby = pB.y - pA.y;
+    const abz = pB.z - pA.z;
+    const ny = adz * abx - adx * abz;
+    assert.ok(ny > 0, `horizon skirt triangle (a,d,b) at s=${s} must have upward +Y normal, got ny=${ny}`);
+    assert.ok(Number.isFinite(ady) && Number.isFinite(aby));
+  }
+
+  const atmoU = createHorizonAtmosphereUniforms();
+  assert.ok(atmoU.uTopColor.value && atmoU.uMidSkyColor.value && atmoU.uHorizonColor.value);
+  assert.ok(atmoU.uFogRange.value.x > 0 && atmoU.uFogRange.value.y > atmoU.uFogRange.value.x);
+  assert.ok(HORIZON_SKY_MIST_GLSL.includes('computeAtmosphericSkyBase'));
+  assert.ok(UNIFIED_ATMO_FOG_FRAGMENT_CHUNK.includes('smoothstep(fogNear, fogFar, atmoDist)'));
+  assert.ok(!UNIFIED_ATMO_FOG_FRAGMENT_CHUNK.includes('0.985'));
+});
+
+test('power profiles (balanced, eco, ultraEco) monotonically reduce render load and sanitize cleanly', () => {
+  assert.equal(POWER_PROFILE_PRESETS.length, 3);
+  assert.equal(sanitizePowerProfile('eco'), 'eco');
+  assert.equal(sanitizePowerProfile('ultraEco'), 'ultraEco');
+  assert.equal(sanitizePowerProfile('unknown', 'balanced'), 'balanced');
+
+  const balanced = computePowerProfileConfig('balanced', { isWallpaperMode: true });
+  const eco = computePowerProfileConfig('eco', { isWallpaperMode: true });
+  const ultra = computePowerProfileConfig('ultraEco', { isWallpaperMode: true });
+
+  // Frame intervals increase (lower FPS) monotonically from balanced -> eco -> ultraEco
+  assert.ok(balanced.steadyFrameMs < eco.steadyFrameMs && eco.steadyFrameMs < ultra.steadyFrameMs);
+  assert.ok(balanced.maxPixelRatio > eco.maxPixelRatio && eco.maxPixelRatio > ultra.maxPixelRatio);
+  assert.ok(balanced.ecosystemSyncInterval < eco.ecosystemSyncInterval && eco.ecosystemSyncInterval < ultra.ecosystemSyncInterval);
+  assert.equal(balanced.shadowsEnabled, true);
+  assert.equal(eco.shadowsEnabled, true);
+  assert.equal(ultra.shadowsEnabled, false);
+  assert.equal(balanced.pauseWhenOccluded, false);
+  assert.equal(eco.pauseWhenOccluded, true);
+  assert.equal(ultra.pauseWhenOccluded, true);
+
+  // Settings sanitization round-trips valid profiles and falls back on invalid ones
+  const sEco = sanitizeDesktopSettings({ powerProfile: 'eco' });
+  assert.equal(sEco.powerProfile, 'eco');
+  const sUltra = sanitizeDesktopSettings({ powerProfile: 'ultraEco' });
+  assert.equal(sUltra.powerProfile, 'ultraEco');
+  const sFallback = sanitizeDesktopSettings({ powerProfile: 'invalid' as unknown as 'balanced' });
+  assert.equal(sFallback.powerProfile, 'balanced');
 });
 
 

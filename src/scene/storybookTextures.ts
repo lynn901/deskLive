@@ -3,6 +3,7 @@ import { mulberry32 } from './terrainMath';
 
 export interface StorybookTexturePack {
   toonGradient: THREE.DataTexture;
+  smoothToonGradient: THREE.DataTexture;
   meadowMap: THREE.CanvasTexture;
   bushMap: THREE.CanvasTexture;
   leafClusterMap: THREE.CanvasTexture;
@@ -18,7 +19,7 @@ export interface StorybookTexturePack {
 /**
  * Generates a soft 5-band watercolor cel-shading ramp for MeshToonMaterial.
  */
-function createToonGradientMap(): THREE.DataTexture {
+function createToonGradientMap(smooth = false): THREE.DataTexture {
   // Smooth painterly tonal bands: deep moss shadow -> cool midtone -> bright sunlit wash
   const stops = [92, 134, 178, 218, 250];
   const data = new Uint8Array(stops.length * 4);
@@ -30,8 +31,8 @@ function createToonGradientMap(): THREE.DataTexture {
     data[i * 4 + 3] = 255;
   }
   const tex = new THREE.DataTexture(data, stops.length, 1, THREE.RGBAFormat);
-  tex.minFilter = THREE.NearestFilter;
-  tex.magFilter = THREE.NearestFilter;
+  tex.minFilter = smooth ? THREE.LinearFilter : THREE.NearestFilter;
+  tex.magFilter = smooth ? THREE.LinearFilter : THREE.NearestFilter;
   tex.generateMipmaps = false;
   tex.needsUpdate = true;
   return tex;
@@ -480,7 +481,8 @@ function createMistSpriteTexture(): THREE.CanvasTexture {
 }
 
 export function createStorybookTextures(maxAnisotropy: number): StorybookTexturePack {
-  const toonGradient = createToonGradientMap();
+  const toonGradient = createToonGradientMap(false);
+  const smoothToonGradient = createToonGradientMap(true);
   const meadowMap = createMeadowTexture(maxAnisotropy);
   const bushMap = createBushFoliageTexture(maxAnisotropy);
   const leafClusterMap = createLeafClusterTexture(maxAnisotropy);
@@ -493,6 +495,7 @@ export function createStorybookTextures(maxAnisotropy: number): StorybookTexture
 
   return {
     toonGradient,
+    smoothToonGradient,
     meadowMap,
     bushMap,
     leafClusterMap,
@@ -504,6 +507,7 @@ export function createStorybookTextures(maxAnisotropy: number): StorybookTexture
     mistSpriteMap,
     dispose: () => {
       toonGradient.dispose();
+      smoothToonGradient.dispose();
       meadowMap.dispose();
       bushMap.dispose();
       leafClusterMap.dispose();

@@ -35,8 +35,15 @@ import {
 import {
   clampCameraExplorePose,
   clampWorldAreaMultiplier,
+  computeHorizonSkirtRadius,
+  computePowerProfileConfig,
   computeWorldAreaBudget,
+  generateDistantForestBeltPlacements,
   mapConcentratedAxis,
+  sampleHorizonSkirtPoint,
+  type DistantForestGrovePlacement,
+  type PowerProfile,
+  type PowerProfileRuntimeConfig,
   type WorldAreaBudget,
 } from './worldScaleLogic';
 import {
@@ -57,8 +64,10 @@ import {
 } from './ecologyLogic';
 import {
   getCameraPresetForTerrain,
+  computeParallelViewportCameraPose,
   computeTopDownCameraPose,
   clampTopDownCameraParams,
+  clampViewpointOffset,
   TOP_DOWN_PITCH_DEFAULT,
   TOP_DOWN_YAW_DEFAULT,
   TOP_DOWN_ZOOM_DEFAULT,
@@ -73,6 +82,9 @@ import {
   computeSunShadowRig,
   computeMoonPhaseAppearance,
   computeWeatherAtmosphere,
+  computeWeatherSkyCloudProfile,
+  computeUnifiedHorizonMistHex,
+  computeHorizonFogRange,
   stepFallingApplePhysics,
   computeFallenAppleRotState,
   stepSnowAccumulation,
@@ -98,6 +110,10 @@ import {
   WILLOW_TREE_VARIANT_COUNT,
   SAKURA_TREE_VARIANT_COUNT,
   createForestWindUniforms,
+  createHorizonAtmosphereUniforms,
+  HORIZON_SKY_MIST_GLSL,
+  UNIFIED_ATMO_FOG_UNIFORM_DECLS,
+  UNIFIED_ATMO_FOG_FRAGMENT_CHUNK,
   computeStorybookWindOffsetCpu,
   applyForestWindToMaterial,
   applySnowCoverToMaterial,
@@ -132,10 +148,15 @@ import {
   getSakuraTreePerchLocal,
   getSakuraTreeSparrowPerchLocal,
   createSeasonalFlowerClusterGeometry,
+  CLOUD_VARIANT_COUNT,
+  createStorybookCloudGeometry,
+  DISTANT_GROVE_VARIANT_COUNT,
+  createDistantForestGroveGeometry,
   createLoneOvalTree,
   createPhysicsPropMesh,
   type AppleFruitAnchor,
   type ForestWindUniforms,
+  type HorizonAtmosphereUniforms,
   type LoneTreeRig,
 } from './storybookModels';
 import { StorybookParticleSystem } from './particleSystem';
@@ -197,19 +218,26 @@ import {
   type OwlState,
 } from './nocturnalLogic';
 import {
-  computeDesktopAvoidanceLayout,
-  computeAnimalIconEscapeTarget,
-  computeTreeAvoidanceTransform,
-  evaluateScreenVisibilityAtNdc,
-  evaluateWorldPointIconClearance,
-  footprintsToAnimalObstacles,
-  pickBestVisibleWorldTarget,
-  projectDesktopObstaclesToWorldFootprints,
   type DesktopAvoidanceLayout,
   type DesktopObstacleRect,
   type ProjectedNdcPoint,
   type WorldObstacleFootprint,
+  computeDesktopAvoidanceLayout,
+  computeAnimalIconEscapeTarget,
+  computeScreenSpaceTreeAvoidance,
+  evaluateScreenVisibilityAtNdc,
+  evaluateWorldPointIconClearance,
+  footprintsToAnimalObstacles,
+  ndcToScreenUv,
+  pickBestVisibleWorldTarget,
+  projectDesktopObstaclesToWorldFootprints,
 } from './desktopAvoidanceLogic';
+import type {
+  CameraViewMode,
+  DesktopViewportSlicePayload,
+  EcosystemSyncSnapshot,
+  SyncedAnimalPose,
+} from '../desktop/macosBridge';
 import {
   buildShelterBackObstacles,
   computeValleyAnimalShelters,
@@ -489,6 +517,24 @@ export class StorybookWorld {
   private readonly renderer: THREE.WebGLRenderer;
   private readonly scene: THREE.Scene;
   private readonly camera: THREE.PerspectiveCamera;
+  private readonly fullSpanCamera: THREE.PerspectiveCamera;
+  private viewportSlice: DesktopViewportSlicePayload | null = null;
+  private isFollowerViewport = false;
+  private currentTopDownFov = 44;
+  private obstaclesByScreen: Record<string, DesktopObstacleRect[]> = {};
+  private parallelPeerCameras: Array<{
+    screenKey: string;
+    camera: THREE.PerspectiveCamera;
+    obstacles: DesktopObstacleRect[];
+  }> = [];
+  private onEcosystemSyncEmit?: (snapshot: EcosystemSyncSnapshot) => void;
+  private ecosystemSyncAccum = 0;
+  private readonly isWallpaperMode: boolean;
+  private readonly forceShadowsFlag: boolean;
+  private powerConfig: PowerProfileRuntimeConfig;
+  private renderPaused = false;
+  private cloudUpdateAccum = 0;
+  private tickTimeoutId: number | null = null;
   private readonly controls: OrbitControls;
   private readonly textures: StorybookTexturePack;
   private readonly particles: StorybookParticleSystem;
@@ -499,25 +545,85 @@ export class StorybookWorld {
 
   private readonly loneTree: LoneTreeRig;
   private readonly terrainMesh: THREE.Mesh;
+  private horizonSkirtMesh: THREE.Mesh | null = null;
+  private horizonSkirtWeights: {
+    valley: Float32Array;
+    far: Float32Array;
+    patch: Float32Array;
+    rock: Float32Array;
+  } | null = null;
+  private distantForestBatches: Array<{
+    mesh: THREE.InstancedMesh;
+    items: DistantForestGrovePlacement[];
+  }> = [];
+  private readonly horizonAtmoUniforms: HorizonAtmosphereUniforms =
+    createHorizonAtmosphereUniforms();
+  private lastFogSyncCamDist = -1;
+  private lastFogSyncPitchDeg = -1;
+  private skyDomeMesh: THREE.Mesh | null = null;
   private readonly interactables: THREE.Object3D[] = [];
   private readonly hemiLight: THREE.HemisphereLight;
   private readonly sunLight: THREE.DirectionalLight;
   private readonly rimLight: THREE.DirectionalLight;
   private skyUniforms: {
     uTopColor: { value: THREE.Color };
+    uMidSkyColor: { value: THREE.Color };
     uHorizonColor: { value: THREE.Color };
+    uWarmGlowColor: { value: THREE.Color };
+    uWarmGlowStrength: { value: number };
     uSunDir: { value: THREE.Vector3 };
     uSunColor: { value: THREE.Color };
     uSunGlowStrength: { value: number };
     uIsNight: { value: number };
     uMoonIllumination: { value: number };
+    uCloudCoverage: { value: number };
+    uCloudOpacity: { value: number };
+    uCloudLightColor: { value: THREE.Color };
+    uCloudShadowColor: { value: THREE.Color };
+    uCloudRimColor: { value: THREE.Color };
+    uCloudSoftness: { value: number };
+    uCloudOffset: { value: THREE.Vector2 };
   } | null = null;
+  private cloudCoverPct: number | null = null;
+  private cloudSpeedScale = 1.0;
+  private cloudAltitudeScale = 1.0;
+  private cloudPuffScaleXZ = 1.0;
+  private cloudPuffScaleY = 1.0;
+  private activeCloudPuffCount = 11;
+  private cloudUniforms: {
+    uSunDir: { value: THREE.Vector3 };
+    uLightColor: { value: THREE.Color };
+    uShadowColor: { value: THREE.Color };
+    uRimColor: { value: THREE.Color };
+    uOpacity: { value: number };
+    uFogColor: { value: THREE.Color };
+    uWarmGlowColor: { value: THREE.Color };
+    uWarmGlowStrength: { value: number };
+    uFogNear: { value: number };
+    uFogFar: { value: number };
+  } | null = null;
+  private cloudBatches: Array<{
+    mesh: THREE.InstancedMesh;
+    items: Array<{
+      globalIndex: number;
+      baseX: number;
+      baseY: number;
+      baseZ: number;
+      scaleX: number;
+      scaleY: number;
+      scaleZ: number;
+      yaw: number;
+      speedFactor: number;
+      bobPhase: number;
+    }>;
+  }> = [];
   private moonDiscMesh: THREE.Mesh | null = null;
   private moonUniforms: {
     uMoonPhase: { value: number };
     uIllumination: { value: number };
     uVisibility: { value: number };
     uSkyTopColor: { value: THREE.Color };
+    uSkyMidColor: { value: THREE.Color };
     uSkyHorizonColor: { value: THREE.Color };
   } | null = null;
   private starField: THREE.Points | null = null;
@@ -679,6 +785,9 @@ export class StorybookWorld {
   private topDownPitchDeg = TOP_DOWN_PITCH_DEFAULT;
   private topDownYawDeg = TOP_DOWN_YAW_DEFAULT;
   private topDownZoom = TOP_DOWN_ZOOM_DEFAULT;
+  private cameraViewMode: CameraViewMode = 'parallel';
+  private viewpointX = 0;
+  private viewpointZ = 0;
   private cameraTransitionActive = false;
   private animalFollowTarget: 'fox' | 'deer' | 'rabbit' | 'sparrow' | 'owl' | 'hedgehog' | null = null;
 
@@ -776,6 +885,8 @@ export class StorybookWorld {
 
   // Desktop obstacle avoidance state (world-space ground footprint projection + tree/animal avoidance)
   private desktopObstacles: DesktopObstacleRect[] = [];
+  private desktopContentObstacles: DesktopObstacleRect[] = [];
+  private globalContentObstacles: DesktopObstacleRect[] = [];
   private desktopAvoidanceEnabled = false;
   private worldObstacleFootprints: WorldObstacleFootprint[] = [];
   private avoidedTreeCount = 0;
@@ -828,14 +939,19 @@ export class StorybookWorld {
     this.onHudChange = onHudChange;
     this.onContextLost = onContextLost;
     this.isSoftwareGl = detectSoftwareWebGL();
+    const initialSearchParams =
+      typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+    this.isWallpaperMode = initialSearchParams?.get('surface') === 'wallpaper';
+    this.forceShadowsFlag = initialSearchParams?.get('forceShadows') === '1';
+    this.powerConfig = computePowerProfileConfig('balanced', {
+      isWallpaperMode: this.isWallpaperMode,
+      isSoftwareGl: this.isSoftwareGl,
+    });
     this.areaBudget = computeWorldAreaBudget(this.worldAreaScale, {
       isHighland: terrainPreset === 'highland',
       isSoftwareGl: this.isSoftwareGl,
     });
-    const urlSeed =
-      typeof window !== 'undefined'
-        ? Number(new URLSearchParams(window.location.search).get('seed'))
-        : NaN;
+    const urlSeed = initialSearchParams ? Number(initialSearchParams.get('seed')) : NaN;
     this.forestRandomSeed =
       Number.isFinite(urlSeed) && urlSeed > 0
         ? Math.floor(urlSeed) >>> 0
@@ -844,22 +960,19 @@ export class StorybookWorld {
     const width = Math.max(container.clientWidth, 320);
     const height = Math.max(container.clientHeight, 320);
 
-    // 1. Renderer setup (modern PBR + software-WebGL safeguards)
+    // 1. Renderer setup (power-aware for always-on desktop wallpaper + software-WebGL safeguards)
     this.renderer = new THREE.WebGLRenderer({
       antialias: !this.isSoftwareGl,
-      powerPreference: 'high-performance',
+      powerPreference: this.isWallpaperMode ? 'low-power' : 'high-performance',
     });
     this.renderer.setSize(width, height);
     this.renderer.setPixelRatio(
-      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 1.5),
+      Math.min(window.devicePixelRatio || 1, this.powerConfig.maxPixelRatio),
     );
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.04;
-    const forceShadows =
-      typeof window !== 'undefined' &&
-      new URLSearchParams(window.location.search).get('forceShadows') === '1';
-    const enableShadows = !this.isSoftwareGl || forceShadows;
+    const enableShadows = this.powerConfig.shadowsEnabled || this.forceShadowsFlag;
     this.renderer.shadowMap.enabled = enableShadows;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.shadowMap.autoUpdate = false;
@@ -882,14 +995,25 @@ export class StorybookWorld {
 
     // 3. Controllable top-down aerial camera centered on the active storybook forest
     this.camera = new THREE.PerspectiveCamera(44, width / height, 0.25, this.areaBudget.cameraFar);
+    this.fullSpanCamera = new THREE.PerspectiveCamera(
+      44,
+      width / height,
+      0.25,
+      this.areaBudget.cameraFar,
+    );
     const initialTopDown = computeTopDownCameraPose(
       this.topDownPitchDeg,
       this.topDownYawDeg,
       this.topDownZoom,
       this.terrainPreset,
       this.worldAreaScale,
+      width / height,
     );
+    this.currentTopDownFov = initialTopDown.fov;
+    this.camera.fov = initialTopDown.fov;
     this.camera.position.set(...initialTopDown.position);
+    this.camera.updateProjectionMatrix();
+    this.syncFullSpanCamera();
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.target.set(...initialTopDown.target);
@@ -898,7 +1022,7 @@ export class StorybookWorld {
     this.controls.enablePan = true;
     this.controls.screenSpacePanning = false;
     this.controls.minDistance = 8.0;
-    this.controls.maxDistance = Math.max(this.areaBudget.controlsMaxDistance, 105);
+    this.controls.maxDistance = Math.max(this.areaBudget.controlsMaxDistance, 320);
     this.controls.minPolarAngle = 0.05;
     this.controls.maxPolarAngle = Math.PI * 0.44;
     this.controls.panSpeed = 0.95 + (this.areaBudget.linearScale - 1.0) * 0.32;
@@ -924,7 +1048,7 @@ export class StorybookWorld {
 
     this.sunLight = new THREE.DirectionalLight(0xfff6dc, 1.55);
     this.sunLight.castShadow = enableShadows;
-    const shadowRes = this.isSoftwareGl ? 1024 : 2048;
+    const shadowRes = this.isSoftwareGl || this.isWallpaperMode ? 1024 : 2048;
     this.sunLight.shadow.mapSize.set(shadowRes, shadowRes);
     const initShadowRig = computeSunShadowRig({ x: -0.45, y: 0.74, z: 0.5 });
     this.sunLight.shadow.camera.near = initShadowRig.near;
@@ -953,12 +1077,18 @@ export class StorybookWorld {
     this.textures = createStorybookTextures(maxAniso);
     this.audio = new WoodlandAudio();
 
-    // 6. Build Terrain, Sky Wash, Watercolor Pond, Instanced Forest, Footpath & Hero Subjects
+    // 6. Build Terrain, Seamless Horizon Skirt, Sky Wash, Watercolor Pond, Instanced Forest, Footpath & Hero Subjects
+    this.forestWindUniforms.atmo = this.horizonAtmoUniforms;
     this.terrainMesh = this.buildTerrainMesh();
     this.scene.add(this.terrainMesh);
     this.interactables.push(this.terrainMesh);
 
+    this.horizonSkirtMesh = this.buildHorizonTerrainSkirt();
+    this.scene.add(this.horizonSkirtMesh);
+    this.buildDistantForestBelt();
+
     this.buildSkyBackdrop();
+    this.buildStorybookClouds();
     this.buildPondMesh();
     this.setSunAngle(48, 318);
     this.buildForestAndProps();
@@ -1237,16 +1367,26 @@ export class StorybookWorld {
   }
 
   private buildSkyBackdrop(): void {
-    // Warm paper-ivory daytime sky or deep indigo moonlit night sky + watercolor sun/moon halo
-    const skyGeo = new THREE.SphereGeometry(this.areaBudget.skyRadius, 28, 18);
+    // 3-stop watercolor sky dome synced with weather, real cloud cover, sun/moon angle & drifting FBM cloud veil
+    const skyGeo = new THREE.SphereGeometry(this.areaBudget.skyRadius, 36, 24);
     this.skyUniforms = {
-      uTopColor: { value: new THREE.Color('#FCFBF1') },
-      uHorizonColor: { value: new THREE.Color('#F3F4E2') },
+      uTopColor: { value: new THREE.Color('#63A6D6') },
+      uMidSkyColor: { value: new THREE.Color('#9ECBE4') },
+      uHorizonColor: { value: new THREE.Color('#E6F0E6') },
+      uWarmGlowColor: { value: new THREE.Color('#FFF4D4') },
+      uWarmGlowStrength: { value: 0.28 },
       uSunDir: { value: new THREE.Vector3(-0.45, 0.74, 0.5).normalize() },
       uSunColor: { value: new THREE.Color('#FFF6DC') },
       uSunGlowStrength: { value: 1.0 },
       uIsNight: { value: 0.0 },
       uMoonIllumination: { value: 0.29 },
+      uCloudCoverage: { value: 0.30 },
+      uCloudOpacity: { value: 0.78 },
+      uCloudLightColor: { value: new THREE.Color('#FFFDF6') },
+      uCloudShadowColor: { value: new THREE.Color('#B6CFE0') },
+      uCloudRimColor: { value: new THREE.Color('#FFFAF0') },
+      uCloudSoftness: { value: 0.44 },
+      uCloudOffset: { value: new THREE.Vector2(0, 0) },
     };
     const skyMat = new THREE.ShaderMaterial({
       side: THREE.BackSide,
@@ -1263,40 +1403,133 @@ export class StorybookWorld {
       `,
       fragmentShader: `
         uniform vec3 uTopColor;
+        uniform vec3 uMidSkyColor;
         uniform vec3 uHorizonColor;
+        uniform vec3 uWarmGlowColor;
+        uniform float uWarmGlowStrength;
         uniform vec3 uSunDir;
         uniform vec3 uSunColor;
         uniform float uSunGlowStrength;
         uniform float uIsNight;
         uniform float uMoonIllumination;
+        uniform float uCloudCoverage;
+        uniform float uCloudOpacity;
+        uniform vec3 uCloudLightColor;
+        uniform vec3 uCloudShadowColor;
+        uniform vec3 uCloudRimColor;
+        uniform float uCloudSoftness;
+        uniform vec2 uCloudOffset;
         varying vec3 vWorldPos;
-        void main() {
-          vec3 dir = normalize(vWorldPos);
-          float h = clamp((dir.y * 180.0 + 10.0) / 85.0, 0.0, 1.0);
-          vec3 col = mix(uHorizonColor, uTopColor, smoothstep(0.0, 0.72, h));
-          float sunDot = max(dot(dir, normalize(uSunDir)), 0.0);
 
+        float hash21(vec2 p) {
+          p = fract(p * vec2(127.1, 311.7));
+          p += dot(p, p + 34.23);
+          return fract(p.x * p.y);
+        }
+
+        float valueNoise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          vec2 u = f * f * (3.0 - 2.0 * f);
+          float a = hash21(i);
+          float b = hash21(i + vec2(1.0, 0.0));
+          float c = hash21(i + vec2(0.0, 1.0));
+          float d = hash21(i + vec2(1.0, 1.0));
+          return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+        }
+
+        float fbm(vec2 p) {
+          float v = 0.0;
+          float amp = 0.52;
+          mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
+          for (int i = 0; i < 4; i++) {
+            v += amp * valueNoise(p);
+            p = rot * p * 2.03 + vec2(13.7, 9.2);
+            amp *= 0.48;
+          }
+          return v;
+        }
+
+        ${HORIZON_SKY_MIST_GLSL}
+
+        void main() {
+          vec3 dir = normalize(vWorldPos - cameraPosition);
+          vec3 sunNorm = normalize(uSunDir);
+
+          // Exact directional + elevation sky base (100% shared with terrain, forest, skirt & distant canopy belt)
+          vec3 horizonMist = computeHorizonSkyMist(
+            dir,
+            uHorizonColor,
+            uWarmGlowColor,
+            uWarmGlowStrength,
+            sunNorm,
+            1.0
+          );
+          vec3 col = computeAtmosphericSkyBase(
+            dir,
+            uHorizonColor,
+            uMidSkyColor,
+            uTopColor,
+            uWarmGlowColor,
+            uWarmGlowStrength,
+            sunNorm
+          );
+
+          float sunDot = max(dot(dir, sunNorm), 0.0);
+          float skyHorizonClear = smoothstep(0.012, 0.14, dir.y);
           if (uIsNight > 0.5) {
-            // Phase-scaled watercolor moonbeam aura (lunar disc itself renders on moonDiscMesh above stars)
+            // Phase-scaled watercolor moonbeam aura (fades softly into horizon mist so skirt rim stays 100% invisible)
             float phaseBoost = 0.22 + 0.78 * uMoonIllumination;
-            float moonHalo = pow(sunDot, 12.0) * 0.30 * uSunGlowStrength * phaseBoost;
-            float innerGlow = pow(sunDot, 76.0) * 0.34 * uSunGlowStrength * phaseBoost;
-            vec3 moonColor = vec3(0.99, 0.96, 0.86);
-            col = mix(col, vec3(0.56, 0.70, 0.84), clamp(moonHalo, 0.0, 0.40));
+            float moonHalo = pow(sunDot, 12.0) * 0.30 * uSunGlowStrength * phaseBoost * skyHorizonClear;
+            float innerGlow = pow(sunDot, 76.0) * 0.34 * uSunGlowStrength * phaseBoost * skyHorizonClear;
+            vec3 moonColor = vec3(0.98, 0.92, 0.74);
+            col = mix(col, vec3(0.28, 0.44, 0.66), clamp(moonHalo, 0.0, 0.40));
             col = mix(col, moonColor, clamp(innerGlow, 0.0, 0.42));
           } else {
-            float softHalo = pow(sunDot, 12.0) * 0.24 * uSunGlowStrength;
-            float sunDisc = smoothstep(0.9965, 0.9992, sunDot) * 0.35 * uSunGlowStrength;
-            col = mix(col, uSunColor, clamp(softHalo + sunDisc, 0.0, 0.55));
+            float softHalo = pow(sunDot, 12.0) * 0.24 * uSunGlowStrength * skyHorizonClear;
+            float sunDisc = smoothstep(0.9965, 0.9992, sunDot) * 0.40 * uSunGlowStrength * smoothstep(0.008, 0.055, dir.y);
+            col = mix(col, uSunColor, clamp(softHalo + sunDisc, 0.0, 0.62));
+          }
+
+          // Procedural high-altitude watercolor FBM cloud veil dissolving smoothly into horizon mist
+          if (dir.y > 0.024) {
+            vec2 skyPlaneUv = dir.xz / (dir.y + 0.24);
+            vec2 cloudUv = skyPlaneUv * 2.35 + uCloudOffset;
+            float n1 = fbm(cloudUv);
+            float n2 = fbm(cloudUv * 2.15 - uCloudOffset * 0.35 + vec2(4.1, -2.7));
+            float densityField = mix(n1, n2, 0.34);
+
+            float threshold = mix(0.68, 0.26, clamp(uCloudCoverage, 0.0, 1.0));
+            float feather = mix(0.08, 0.28, clamp(uCloudSoftness, 0.0, 1.0));
+            float cloudAlpha = smoothstep(threshold - feather * 0.5, threshold + feather, densityField);
+            float horizonFade = smoothstep(0.024, 0.18, dir.y);
+            cloudAlpha *= horizonFade * clamp(uCloudOpacity, 0.0, 1.0);
+
+            if (cloudAlpha > 0.005) {
+              // Directional cloud underside shading by sampling slightly toward the sun/moon
+              vec2 sunStep = normalize(sunNorm.xz + vec2(0.0001)) * 0.16;
+              float towardSun = fbm(cloudUv + sunStep);
+              float litFactor = clamp((densityField - towardSun) * 2.2 + 0.58, 0.0, 1.0);
+              vec3 cloudCol = mix(uCloudShadowColor, uCloudLightColor, litFactor);
+
+              // Luminous silver/golden cloud rim near sun/moon
+              float rim = pow(sunDot, 5.0) * (1.0 - smoothstep(0.45, 0.92, cloudAlpha)) * (uIsNight > 0.5 ? 0.52 * uMoonIllumination : 0.72);
+              cloudCol = mix(cloudCol, uCloudRimColor, clamp(rim, 0.0, 0.75));
+              // Softly veil low clouds toward horizon mist so cloud decks melt naturally into the sky base
+              cloudCol = mix(horizonMist, cloudCol, smoothstep(0.024, 0.16, dir.y));
+              col = mix(col, cloudCol, clamp(cloudAlpha, 0.0, 0.95));
+            }
           }
 
           gl_FragColor = vec4(col, 1.0);
+          #include <colorspace_fragment>
         }
       `,
     });
     const skyDome = new THREE.Mesh(skyGeo, skyMat);
     skyDome.renderOrder = -3;
     skyDome.raycast = () => {};
+    this.skyDomeMesh = skyDome;
     this.scene.add(skyDome);
 
     // Hand-painted twinkling storybook starfield dome (shown during night skies)
@@ -1352,8 +1585,9 @@ export class StorybookWorld {
       uMoonPhase: { value: this.moonPhase },
       uIllumination: { value: computeMoonPhaseAppearance(this.moonPhase).illumination },
       uVisibility: { value: 1.0 },
-      uSkyTopColor: { value: new THREE.Color('#121E32') },
-      uSkyHorizonColor: { value: new THREE.Color('#253A52') },
+      uSkyTopColor: { value: new THREE.Color('#0F1B2F') },
+      uSkyMidColor: { value: new THREE.Color('#182B44') },
+      uSkyHorizonColor: { value: new THREE.Color('#253A54') },
     };
     const moonSize = 24 * (this.areaBudget.moonDistance / 150);
     const moonGeo = new THREE.PlaneGeometry(moonSize, moonSize);
@@ -1377,6 +1611,7 @@ export class StorybookWorld {
         uniform float uIllumination;
         uniform float uVisibility;
         uniform vec3 uSkyTopColor;
+        uniform vec3 uSkyMidColor;
         uniform vec3 uSkyHorizonColor;
         varying vec2 vUv;
         varying vec3 vWorldPos;
@@ -1410,25 +1645,28 @@ export class StorybookWorld {
           float maria1 = sin(tUV.x * 4.4 + 0.8) * cos(tUV.y * 3.9 - 0.5);
           float maria2 = sin((tUV.x - tUV.y) * 6.2 + 1.2) * cos((tUV.x + tUV.y) * 5.0 - 0.3);
           float mariaPatch = smoothstep(0.16, 0.84, 0.5 + 0.34 * maria1 + 0.18 * maria2);
-          vec3 creamMoon = vec3(0.99, 0.96, 0.86);
-          vec3 ochreMaria = vec3(0.84, 0.81, 0.71);
+          vec3 creamMoon = vec3(0.98, 0.92, 0.74);
+          vec3 ochreMaria = vec3(0.68, 0.62, 0.46);
           vec3 litCol = mix(creamMoon, ochreMaria, mariaPatch * 0.38);
           litCol *= mix(0.88, 1.03, smoothstep(0.0, 0.55, sphereN.z));
 
           // Seamless sky-matched dark side + delicate airy earthshine so unlit moon occludes stars naturally
-          float h = clamp((vWorldPos.y + 10.0) / 85.0, 0.0, 1.0);
-          vec3 skyBg = mix(uSkyHorizonColor, uSkyTopColor, smoothstep(0.0, 0.72, h));
+          vec3 dir = normalize(vWorldPos - cameraPosition);
+          float up = clamp(dir.y, 0.0, 1.0);
+          vec3 skyBg = mix(uSkyHorizonColor, uSkyMidColor, smoothstep(0.010, 0.24, up));
+          skyBg = mix(skyBg, uSkyTopColor, smoothstep(0.18, 0.72, up));
           float haloLift = 0.24 * uVisibility * (0.22 + 0.78 * uIllumination);
-          vec3 localSky = mix(skyBg, vec3(0.56, 0.70, 0.84), clamp(haloLift, 0.0, 0.38));
-          vec3 earthshine = mix(localSky, vec3(0.24, 0.34, 0.46), 0.22);
+          vec3 localSky = mix(skyBg, vec3(0.26, 0.40, 0.60), clamp(haloLift, 0.0, 0.38));
+          vec3 earthshine = mix(localSky, vec3(0.06, 0.11, 0.20), 0.22);
           float darkRim = smoothstep(0.80, 0.99, length(tUV)) * (1.0 - lit) * 0.14 * (0.4 + 0.6 * (1.0 - uIllumination));
-          vec3 darkCol = earthshine + vec3(0.40, 0.52, 0.66) * darkRim;
+          vec3 darkCol = earthshine + vec3(0.18, 0.28, 0.44) * darkRim;
 
           vec3 moonCol = mix(darkCol, litCol, lit);
           vec3 finalCol = mix(localSky, moonCol, clamp(uVisibility, 0.16, 1.0));
           float cloudFade = smoothstep(0.0, 0.22, uVisibility + 0.10);
 
           gl_FragColor = vec4(finalCol, discAlpha * cloudFade);
+          #include <colorspace_fragment>
         }
       `,
     });
@@ -1437,6 +1675,205 @@ export class StorybookWorld {
     this.moonDiscMesh.renderOrder = -1;
     this.moonDiscMesh.raycast = () => {};
     this.scene.add(this.moonDiscMesh);
+  }
+
+  private buildStorybookClouds(): void {
+    // 28 fluffy volumetric 3D storybook cumulus clouds distributed across mid-far sky rings (3 draw calls total)
+    const totalClouds = 28;
+    const perVariant = Array.from({ length: CLOUD_VARIANT_COUNT }, () => [] as Array<{
+      globalIndex: number;
+      baseX: number;
+      baseY: number;
+      baseZ: number;
+      scaleX: number;
+      scaleY: number;
+      scaleZ: number;
+      yaw: number;
+      speedFactor: number;
+      bobPhase: number;
+    }>);
+
+    this.cloudUniforms = {
+      uSunDir: { value: new THREE.Vector3(-0.45, 0.74, 0.5).normalize() },
+      uLightColor: { value: new THREE.Color('#FFFDF6') },
+      uShadowColor: { value: new THREE.Color('#B6CFE0') },
+      uRimColor: { value: new THREE.Color('#FFFAF0') },
+      uOpacity: { value: 0.78 },
+      uFogColor: { value: new THREE.Color('#E6F0E6') },
+      uWarmGlowColor: { value: new THREE.Color('#FFF4D4') },
+      uWarmGlowStrength: { value: 0.28 },
+      uFogNear: { value: 180 },
+      uFogFar: { value: 720 },
+    };
+
+    const cloudMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      uniforms: this.cloudUniforms,
+      vertexShader: `
+        attribute float aCloudHeight;
+        varying float vCloudHeight;
+        varying vec3 vWorldNormal;
+        varying vec3 vWorldPos;
+        void main() {
+          vCloudHeight = aCloudHeight;
+          mat4 instModel = modelMatrix * instanceMatrix;
+          vec4 wp = instModel * vec4(position, 1.0);
+          vWorldPos = wp.xyz;
+          vWorldNormal = normalize(mat3(instModel) * normal);
+          gl_Position = projectionMatrix * viewMatrix * wp;
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 uSunDir;
+        uniform vec3 uLightColor;
+        uniform vec3 uShadowColor;
+        uniform vec3 uRimColor;
+        uniform float uOpacity;
+        uniform vec3 uFogColor;
+        uniform vec3 uWarmGlowColor;
+        uniform float uWarmGlowStrength;
+        uniform float uFogNear;
+        uniform float uFogFar;
+        varying float vCloudHeight;
+        varying vec3 vWorldNormal;
+        varying vec3 vWorldPos;
+
+        ${HORIZON_SKY_MIST_GLSL}
+
+        void main() {
+          vec3 n = normalize(vWorldNormal);
+          vec3 sunNorm = normalize(uSunDir);
+          vec3 toCam = normalize(cameraPosition - vWorldPos);
+          vec3 viewRay = -toCam;
+
+          float ndl = clamp(dot(n, sunNorm) * 0.5 + 0.5, 0.0, 1.0);
+          float litT = clamp(mix(vCloudHeight, ndl, 0.52), 0.0, 1.0);
+          // Soft stepped watercolor shading
+          float paintedLit = mix(litT, smoothstep(0.18, 0.85, litT), 0.65);
+          vec3 col = mix(uShadowColor, uLightColor, paintedLit);
+
+          float fresnel = pow(1.0 - max(dot(n, toCam), 0.0), 2.4);
+          float sunSide = pow(max(dot(viewRay, sunNorm), 0.0), 3.0);
+          float rim = fresnel * (0.28 + 0.72 * sunSide);
+          col = mix(col, uRimColor, clamp(rim * 0.68, 0.0, 0.75));
+
+          // Softly blend distant & low-elevation clouds into exact directional sky horizon mist
+          vec3 horizonMist = computeHorizonSkyMist(
+            viewRay,
+            uFogColor,
+            uWarmGlowColor,
+            uWarmGlowStrength,
+            sunNorm,
+            1.0
+          );
+          float dist = length(vWorldPos - cameraPosition);
+          float fogT = smoothstep(uFogNear * 1.15, uFogFar * 1.80, dist);
+          float elevFade = smoothstep(0.025, 0.17, viewRay.y);
+          float mistBlend = clamp(max(fogT * 0.82, (1.0 - elevFade) * 0.85), 0.0, 0.94);
+          col = mix(col, horizonMist, mistBlend);
+
+          // Softly fade clouds when looking straight down from high top-down angles so desktop icons stay crisp
+          float downLook = smoothstep(-0.92, -0.58, -abs(toCam.y));
+          float alpha = uOpacity * mix(0.32, 0.94, vCloudHeight * 0.55 + 0.45) * (1.0 - fogT * 0.58) * mix(0.28, 1.0, downLook) * mix(0.15, 1.0, elevFade);
+          if (alpha < 0.01) discard;
+          gl_FragColor = vec4(col, alpha);
+          #include <colorspace_fragment>
+        }
+      `,
+    });
+
+    // Deterministic pseudo-random cloud ring distribution across the expansive horizon
+    let seed = 918273;
+    const rand = () => {
+      seed = (seed * 16807) % 2147483647;
+      return (seed - 1) / 2147483646;
+    };
+
+    const cloudSpan = Math.round(Math.max(760, this.areaBudget.skyRadius * 0.65));
+    for (let i = 0; i < totalClouds; i++) {
+      const variant = i % CLOUD_VARIANT_COUNT;
+      const goldenAngle = i * 2.3999632 + rand() * 0.35;
+      const radius = 210 + (i / totalClouds) * (cloudSpan * 0.85) + (rand() - 0.5) * 55;
+      const baseX = Math.cos(goldenAngle) * radius;
+      const baseZ = -20 + Math.sin(goldenAngle) * radius;
+      const baseY = 135 + rand() * 85;
+      const scaleBase = 4.0 + rand() * 4.4;
+      perVariant[variant].push({
+        globalIndex: i,
+        baseX,
+        baseY,
+        baseZ,
+        scaleX: scaleBase * (0.90 + rand() * 0.30),
+        scaleY: scaleBase * (0.66 + rand() * 0.24),
+        scaleZ: scaleBase * (0.82 + rand() * 0.26),
+        yaw: rand() * Math.PI * 2,
+        speedFactor: 0.72 + rand() * 0.56,
+        bobPhase: rand() * Math.PI * 2,
+      });
+    }
+
+    this.cloudBatches = [];
+    for (let v = 0; v < CLOUD_VARIANT_COUNT; v++) {
+      const items = perVariant[v];
+      if (items.length === 0) continue;
+      const geo = createStorybookCloudGeometry(v);
+      const mesh = new THREE.InstancedMesh(geo, cloudMat, items.length);
+      mesh.name = `storybook-clouds-${v}`;
+      mesh.castShadow = false;
+      mesh.receiveShadow = false;
+      mesh.frustumCulled = false;
+      mesh.renderOrder = 2;
+      mesh.raycast = () => {};
+      this.scene.add(mesh);
+      this.cloudBatches.push({ mesh, items });
+    }
+    this.updateStorybookClouds(0);
+  }
+
+  private updateStorybookClouds(elapsed: number): void {
+    const dir = windDirectionVector(this.windDirectionDeg);
+    const speed = (1.6 + this.smoothWindStrength * 4.2) * this.cloudSpeedScale;
+    const span = Math.round(Math.max(760, this.areaBudget.skyRadius * 0.65));
+    const wrap = (val: number) => {
+      const shifted = ((val + span) % (span * 2) + span * 2) % (span * 2);
+      return shifted - span;
+    };
+
+    if (this.skyUniforms) {
+      this.skyUniforms.uCloudOffset.value.set(
+        dir.x * elapsed * 0.0085 * speed * 0.35,
+        dir.z * elapsed * 0.0085 * speed * 0.35,
+      );
+    }
+
+    const activeLimit = this.activeCloudPuffCount;
+    for (const batch of this.cloudBatches) {
+      let count = 0;
+      for (let i = 0; i < batch.items.length; i++) {
+        const it = batch.items[i];
+        if (it.globalIndex >= activeLimit) continue;
+        const drift = elapsed * speed * it.speedFactor;
+        const x = wrap(it.baseX + dir.x * drift);
+        const z = wrap(it.baseZ + dir.z * drift + 20) - 20;
+        const y = it.baseY * this.cloudAltitudeScale + Math.sin(elapsed * 0.25 + it.bobPhase) * 1.4;
+
+        _vec3.set(x, y, z);
+        _quat.setFromAxisAngle(THREE.Object3D.DEFAULT_UP, it.yaw);
+        _scale.set(
+          it.scaleX * this.cloudPuffScaleXZ,
+          it.scaleY * this.cloudPuffScaleY,
+          it.scaleZ * this.cloudPuffScaleXZ,
+        );
+        _mat4.compose(_vec3, _quat, _scale);
+        batch.mesh.setMatrixAt(count, _mat4);
+        count++;
+      }
+      batch.mesh.count = count;
+      if (count > 0) {
+        batch.mesh.instanceMatrix.needsUpdate = true;
+      }
+    }
   }
 
   private buildPondMesh(): void {
@@ -1923,9 +2360,14 @@ export class StorybookWorld {
           snowSuppress[i] = 1 - THREE.MathUtils.smoothstep(pInfo.normalizedDist, 0.76, 1.05);
         }
       }
+      let farVal = 0;
       if (z < farStartZ) {
-        farW[i] = THREE.MathUtils.clamp((farStartZ - z) / farSpan, 0, 1) * 0.55;
+        farVal = THREE.MathUtils.clamp((farStartZ - z) / farSpan, 0, 1) * 0.55;
       }
+      // Smoothly feather all 4 terrain edges into the distant wooded horizon skirt
+      const edgeNorm = Math.max(Math.abs(x) / halfW, Math.abs(z - centerZ) / halfD);
+      const edgeFar = THREE.MathUtils.smoothstep(edgeNorm, 0.74, 1.0) * 0.42;
+      farW[i] = Math.max(farVal, edgeFar);
     }
 
     this.terrainVertexWeights = {
@@ -1957,6 +2399,7 @@ export class StorybookWorld {
         maxBlend: 0.94,
         useTerrainSuppress: true,
       },
+      this.horizonAtmoUniforms,
     );
 
     const mesh = new THREE.Mesh(geo, mat);
@@ -2022,6 +2465,458 @@ export class StorybookWorld {
         g += (_colorC.g - g) * ft;
         b += (_colorC.b - b) * ft;
       }
+
+      arr[i * 3 + 0] = r;
+      arr[i * 3 + 1] = g;
+      arr[i * 3 + 2] = b;
+    }
+    colorAttr.needsUpdate = true;
+  }
+
+  private buildHorizonTerrainSkirt(): THREE.Mesh {
+    const {
+      terrainWidth: width,
+      terrainDepth: depth,
+      terrainCenterZ: centerZ,
+      skyRadius,
+    } = this.areaBudget;
+    const halfW = width * 0.5;
+    const halfD = depth * 0.5;
+    const outerRadius = computeHorizonSkirtRadius(skyRadius);
+
+    const segAround = 160;
+    const segRadial = 18;
+    const cols = segAround + 1;
+    const rows = segRadial + 1;
+    const vertCount = cols * rows;
+
+    const positions = new Float32Array(vertCount * 3);
+    const uvs = new Float32Array(vertCount * 2);
+    const colors = new Float32Array(vertCount * 3);
+    const radialTAttr = new Float32Array(vertCount);
+    const ridgeFactorAttr = new Float32Array(vertCount);
+    const valleyW = new Float32Array(vertCount);
+    const farW = new Float32Array(vertCount);
+    const patchW = new Float32Array(vertCount);
+    const rockW = new Float32Array(vertCount);
+    const isHighland = this.terrainPreset === 'highland';
+    const isPlains = this.terrainPreset === 'plains';
+    const farStartZ = -42 * (0.76 + 0.24 * this.areaBudget.linearScale);
+    const farSpan = 36 * this.areaBudget.linearScale;
+
+    for (let r = 0; r < rows; r++) {
+      const t = r / segRadial;
+      for (let c = 0; c < cols; c++) {
+        const s = c / segAround;
+        const idx = r * cols + c;
+        const pt = sampleHorizonSkirtPoint(
+          s,
+          t,
+          halfW,
+          halfD,
+          centerZ,
+          outerRadius,
+          this.terrainPreset,
+          groundHeightAt,
+        );
+
+        positions[idx * 3 + 0] = pt.x;
+        positions[idx * 3 + 1] = pt.y;
+        positions[idx * 3 + 2] = pt.z;
+        // 1:1 UV scale parity with PlaneGeometry(width, depth) across the perimeter seam
+        uvs[idx * 2 + 0] = pt.x / width + 0.5;
+        uvs[idx * 2 + 1] = (pt.z - centerZ) / depth + 0.5;
+        radialTAttr[idx] = t;
+        ridgeFactorAttr[idx] = pt.ridgeFactor;
+
+        // Match exact terrainMesh weights at t = 0, then smoothly blend into rolling distant ridges
+        const seamBlend = THREE.MathUtils.smoothstep(t, 0.0, 0.16);
+        const seamValley = isPlains
+          ? THREE.MathUtils.clamp(
+              0.42 + Math.sin(pt.x * 0.17 - pt.z * 0.13) * 0.12 + Math.cos(pt.x * 0.09 + pt.z * 0.14) * 0.08,
+              0.24,
+              0.96,
+            )
+          : THREE.MathUtils.clamp((pt.y - 2.0) / (isHighland ? 13.5 : 7.5), 0, 1) * 0.75 + 0.25;
+        const ridgeValley = pt.ridgeFactor * 0.62 + 0.24;
+        valleyW[idx] = THREE.MathUtils.lerp(seamValley, ridgeValley, seamBlend);
+
+        const seamFarZ =
+          pt.z < farStartZ ? THREE.MathUtils.clamp((farStartZ - pt.z) / farSpan, 0, 1) * 0.55 : 0;
+        const seamFar = Math.max(seamFarZ, 0.42);
+        farW[idx] = Math.min(0.95, THREE.MathUtils.lerp(seamFar, 0.34 + pt.farBlend * 0.62, seamBlend));
+
+        const seamPatch =
+          (Math.sin(pt.x * 0.14 + pt.z * 0.11) * 0.5 +
+            Math.cos(pt.x * 0.08 - pt.z * 0.15 + 1.3) * 0.5) *
+          (isPlains ? 0.18 : 0.14);
+        const distantPatch = Math.sin(pt.x * 0.055 + pt.z * 0.045) * 0.08;
+        patchW[idx] = THREE.MathUtils.lerp(seamPatch, distantPatch, seamBlend);
+
+        const seamRock = isHighland ? terrainRockSlopeFactor(pt.x, pt.z) : 0;
+        const ridgeRock = isHighland ? Math.max(0, (pt.ridgeFactor - 0.62) * 0.60) * pt.farBlend : 0;
+        rockW[idx] = THREE.MathUtils.lerp(seamRock, ridgeRock, seamBlend);
+      }
+    }
+
+    const indices: number[] = [];
+    for (let r = 0; r < segRadial; r++) {
+      for (let c = 0; c < segAround; c++) {
+        const a = r * cols + c;
+        const b = a + 1;
+        const d = (r + 1) * cols + c;
+        const e = d + 1;
+        // Outward-facing upward (+Y) winding so vertex normals point cleanly skyward for lighting & snow
+        indices.push(a, d, b);
+        indices.push(b, d, e);
+      }
+    }
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    geo.setAttribute('aRadialT', new THREE.BufferAttribute(radialTAttr, 1));
+    geo.setAttribute('aRidgeFactor', new THREE.BufferAttribute(ridgeFactorAttr, 1));
+    geo.setIndex(indices);
+    geo.computeVertexNormals();
+
+    this.horizonSkirtWeights = {
+      valley: valleyW,
+      far: farW,
+      patch: patchW,
+      rock: rockW,
+    };
+
+    // Smooth LinearFilter toon ramp matches main terrain luminance 1:1 across all sun angles with zero harsh banding
+    const mat = new THREE.MeshToonMaterial({
+      color: 0xffffff,
+      vertexColors: true,
+      map: this.textures.meadowMap,
+      gradientMap: this.textures.smoothToonGradient,
+      side: THREE.FrontSide,
+      fog: true,
+    });
+    const atmoU = this.horizonAtmoUniforms;
+    const snowU = this.forestWindUniforms.uSnowAmount;
+    mat.onBeforeCompile = (shader) => {
+      shader.uniforms.uSnowAmount = snowU;
+      shader.uniforms.uAtmoHorizonColor = atmoU.uHorizonColor;
+      shader.uniforms.uAtmoMidSkyColor = atmoU.uMidSkyColor;
+      shader.uniforms.uAtmoTopColor = atmoU.uTopColor;
+      shader.uniforms.uAtmoWarmGlowColor = atmoU.uWarmGlowColor;
+      shader.uniforms.uAtmoWarmGlowStrength = atmoU.uWarmGlowStrength;
+      shader.uniforms.uAtmoSunDir = atmoU.uSunDir;
+      shader.uniforms.uAtmoIsNight = atmoU.uIsNight;
+      shader.uniforms.uValleyMistBaseY = atmoU.uValleyMistBaseY;
+      shader.uniforms.uValleyMistStrength = atmoU.uValleyMistStrength;
+      shader.uniforms.uDistantForestDark = atmoU.uDistantForestDark;
+      shader.uniforms.uDistantForestLight = atmoU.uDistantForestLight;
+
+      shader.vertexShader =
+        `attribute float aRadialT;\n` +
+        `attribute float aRidgeFactor;\n` +
+        `varying float vRadialT;\n` +
+        `varying float vRidgeFactor;\n` +
+        `varying vec3 vAtmoWorldPos;\n` +
+        `varying float vHorizonUp;\n` +
+        shader.vertexShader.replace(
+          '#include <project_vertex>',
+          `#include <project_vertex>
+          vec4 horizonWP = modelMatrix * vec4( transformed, 1.0 );
+          vAtmoWorldPos = horizonWP.xyz;
+          vHorizonUp = normalize( mat3( modelMatrix ) * objectNormal ).y;
+          vRadialT = aRadialT;
+          vRidgeFactor = aRidgeFactor;`,
+        );
+
+      shader.fragmentShader =
+        `uniform float uSnowAmount;\n` +
+        `uniform float uValleyMistBaseY;\n` +
+        `uniform float uValleyMistStrength;\n` +
+        `uniform vec3 uDistantForestDark;\n` +
+        `uniform vec3 uDistantForestLight;\n` +
+        `varying float vRadialT;\n` +
+        `varying float vRidgeFactor;\n` +
+        `varying float vHorizonUp;\n` +
+        UNIFIED_ATMO_FOG_UNIFORM_DECLS +
+        shader.fragmentShader
+          .replace(
+            '#include <color_fragment>',
+            `#include <color_fragment>
+            // Organically weave distant woodland canopy over rolling horizon hills (feathered past the seam to avoid any rectangular edge)
+            float edgeWave = sin(vAtmoWorldPos.x * 0.021 + 0.5) * 0.024 + cos(vAtmoWorldPos.z * 0.019 - 0.8) * 0.024;
+            float canopyIntro = smoothstep(0.065 + edgeWave, 0.30 + edgeWave, vRadialT) * (1.0 - smoothstep(0.62, 0.90, vRadialT));
+            if (canopyIntro > 0.002) {
+              vec2 fp = vAtmoWorldPos.xz;
+              float c1 = sin(fp.x * 0.085 + sin(fp.y * 0.072) * 1.65) * 0.5 + 0.5;
+              float c2 = cos(fp.x * 0.19 - fp.y * 0.16 + sin(fp.x * 0.045) * 1.4) * 0.5 + 0.5;
+              float c3 = sin(fp.x * 0.031 - fp.y * 0.027 + 0.8) * 0.5 + 0.5;
+              float canopyPatch = clamp(c1 * 0.48 + c2 * 0.34 + c3 * 0.18, 0.0, 1.0);
+              vec3 woodedCol = mix(uDistantForestDark, uDistantForestLight, smoothstep(0.20, 0.84, canopyPatch * 0.72 + vRidgeFactor * 0.36));
+              diffuseColor.rgb = mix(diffuseColor.rgb, woodedCol, canopyIntro * (0.34 + 0.34 * canopyPatch));
+            }
+            if (uSnowAmount > 0.004) {
+              float sp1 = sin(vAtmoWorldPos.x * 0.14 + sin(vAtmoWorldPos.z * 0.11) * 1.45) * 0.5 + 0.5;
+              float sp2 = cos(vAtmoWorldPos.x * 0.42 - vAtmoWorldPos.z * 0.36) * 0.5 + 0.5;
+              float snowNoise = sp1 * 0.62 + sp2 * 0.38;
+              float upScore = smoothstep(0.20, 0.85, vHorizonUp);
+              float snowThresh = mix(0.96, -0.14, uSnowAmount);
+              float snowMask = smoothstep(snowThresh, snowThresh + 0.32, upScore * 0.86 + snowNoise * 0.38)
+                             * smoothstep(0.0, 0.12, uSnowAmount);
+              vec3 snowColor = mix(vec3(0.84, 0.90, 0.96), vec3(0.97, 0.985, 1.0), clamp(vHorizonUp * 0.55 + 0.45, 0.0, 1.0));
+              diffuseColor.rgb = mix(diffuseColor.rgb, snowColor, snowMask * 0.94);
+            }`,
+          )
+          .replace(
+            '#include <fog_fragment>',
+            `#ifdef USE_FOG
+              vec3 atmoDelta = vAtmoWorldPos - cameraPosition;
+              float atmoDist = length(atmoDelta);
+              vec3 atmoViewDir = atmoDist > 0.0001 ? (atmoDelta / atmoDist) : vec3(0.0, 0.0, -1.0);
+              vec3 atmoSunNorm = normalize(uAtmoSunDir);
+              // Strict monotonic distance fog (100% identical to main terrain & forest, zero depth inversion!)
+              float distFog = smoothstep(fogNear, fogFar, atmoDist);
+              // Guaranteed outer rim dissolution strictly beyond the 3D distant forest belt (vRadialT > 0.50)
+              float rimDissolve = smoothstep(0.50, 0.88, vRadialT);
+
+              vec3 atmoSkyLinear = computeAtmosphericSkyBase(
+                atmoViewDir,
+                uAtmoHorizonColor,
+                uAtmoMidSkyColor,
+                uAtmoTopColor,
+                uAtmoWarmGlowColor,
+                uAtmoWarmGlowStrength,
+                atmoSunNorm
+              );
+              vec3 atmoAerialLinear = mix(atmoSkyLinear, uAtmoMidSkyColor, uAtmoIsNight > 0.5 ? 0.30 : 0.22);
+              vec3 atmoAerialOut = linearToOutputTexel(vec4(atmoAerialLinear, 1.0)).rgb;
+              vec3 atmoSkyOut = linearToOutputTexel(vec4(atmoSkyLinear, 1.0)).rgb;
+
+              // Stage 1: Subtle mid-far aerial haze matching main terrain & distant forest belt
+              float baseMist = max(distFog, rimDissolve);
+              float aerialMask = smoothstep(fogNear * 0.68, fogFar * 0.84, atmoDist) * (1.0 - baseMist) * (uAtmoIsNight > 0.5 ? 0.24 : 0.26);
+              gl_FragColor.rgb = mix(gl_FragColor.rgb, atmoAerialOut, clamp(aerialMask, 0.0, 0.32));
+
+              // Stage 2: Gentle low-valley mist pooling softly in distant troughs past the 3D belt
+              float valleyDepth = exp(-max(0.0, vAtmoWorldPos.y - uValleyMistBaseY) * 0.115);
+              float valleyMist = valleyDepth * smoothstep(0.24, 0.52, vRadialT) * uValleyMistStrength * 0.55;
+
+              // Stage 3: Exact 100.0% sky-dome fusion along the exact same camera ray
+              float totalMist = clamp(max(baseMist, valleyMist), 0.0, 1.0);
+              gl_FragColor.rgb = mix(gl_FragColor.rgb, atmoSkyOut, totalMist);
+            #endif`,
+          );
+    };
+    mat.customProgramCacheKey = () => 'storybook_horizon_skirt_atmo_v2';
+
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.name = 'storybook-horizon-skirt';
+    mesh.receiveShadow = false;
+    mesh.castShadow = false;
+    mesh.raycast = () => {};
+    this.horizonSkirtMesh = mesh;
+    this.updateHorizonSkirtSeasonalColors(INITIAL_WORLD_DAY);
+    return mesh;
+  }
+
+  private buildDistantForestBelt(): void {
+    const {
+      terrainWidth: width,
+      terrainDepth: depth,
+      terrainCenterZ: centerZ,
+      skyRadius,
+      linearScale,
+    } = this.areaBudget;
+    const outerRadius = computeHorizonSkirtRadius(skyRadius);
+    const placements = generateDistantForestBeltPlacements({
+      halfW: width * 0.5,
+      halfD: depth * 0.5,
+      centerZ,
+      outerRadius,
+      terrainPreset: this.terrainPreset,
+      linearScale,
+      sampleBaseHeight: groundHeightAt,
+      seed: this.forestRandomSeed ^ 0x51a3f,
+      isSoftwareGl: this.isSoftwareGl,
+    });
+
+    // Smooth LinearFilter toon ramp matches main trees & horizon skirt lighting seamlessly at all sun elevations
+    const mat = new THREE.MeshToonMaterial({
+      color: 0xffffff,
+      gradientMap: this.textures.smoothToonGradient,
+      fog: true,
+    });
+    const atmoU = this.horizonAtmoUniforms;
+    const snowU = this.forestWindUniforms.uSnowAmount;
+    mat.onBeforeCompile = (shader) => {
+      shader.uniforms.uSnowAmount = snowU;
+      shader.uniforms.uAtmoHorizonColor = atmoU.uHorizonColor;
+      shader.uniforms.uAtmoMidSkyColor = atmoU.uMidSkyColor;
+      shader.uniforms.uAtmoTopColor = atmoU.uTopColor;
+      shader.uniforms.uAtmoWarmGlowColor = atmoU.uWarmGlowColor;
+      shader.uniforms.uAtmoWarmGlowStrength = atmoU.uWarmGlowStrength;
+      shader.uniforms.uAtmoSunDir = atmoU.uSunDir;
+      shader.uniforms.uAtmoIsNight = atmoU.uIsNight;
+
+      shader.vertexShader =
+        `attribute float aCanopyHeight;\n` +
+        `varying float vCanopyHeight;\n` +
+        `varying vec3 vAtmoWorldPos;\n` +
+        `varying float vHorizonUp;\n` +
+        shader.vertexShader.replace(
+          '#include <project_vertex>',
+          `#include <project_vertex>
+          #ifdef USE_INSTANCING
+            vec4 horizonWP = modelMatrix * instanceMatrix * vec4( transformed, 1.0 );
+            vec3 horizonWN = normalize( mat3( modelMatrix ) * mat3( instanceMatrix ) * objectNormal );
+          #else
+            vec4 horizonWP = modelMatrix * vec4( transformed, 1.0 );
+            vec3 horizonWN = normalize( mat3( modelMatrix ) * objectNormal );
+          #endif
+          vAtmoWorldPos = horizonWP.xyz;
+          vHorizonUp = horizonWN.y;
+          vCanopyHeight = aCanopyHeight;`,
+        );
+
+      shader.fragmentShader =
+        `uniform float uSnowAmount;\n` +
+        `varying float vCanopyHeight;\n` +
+        `varying float vHorizonUp;\n` +
+        UNIFIED_ATMO_FOG_UNIFORM_DECLS +
+        shader.fragmentShader
+          .replace(
+            '#include <color_fragment>',
+            `#include <color_fragment>
+            // Soft storybook crown shading: deeper mossy base -> sunlit painterly treetop crowns
+            float crownShade = mix(0.76, 1.12, smoothstep(0.06, 0.92, vCanopyHeight));
+            diffuseColor.rgb *= crownShade;
+            if (uSnowAmount > 0.004) {
+              float snowCap = smoothstep(0.28, 0.86, vCanopyHeight) * smoothstep(0.18, 0.72, vHorizonUp) * smoothstep(0.0, 0.14, uSnowAmount);
+              vec3 snowColor = mix(vec3(0.84, 0.90, 0.96), vec3(0.97, 0.985, 1.0), clamp(vCanopyHeight * 0.55 + 0.45, 0.0, 1.0));
+              diffuseColor.rgb = mix(diffuseColor.rgb, snowColor, snowCap * uSnowAmount * 0.92);
+            }`,
+          )
+          .replace('#include <fog_fragment>', UNIFIED_ATMO_FOG_FRAGMENT_CHUNK);
+    };
+    mat.customProgramCacheKey = () => 'storybook_distant_forest_belt_v2';
+
+    this.distantForestBatches = [];
+    for (let v = 0; v < DISTANT_GROVE_VARIANT_COUNT; v++) {
+      const items = placements.filter((p) => p.variant === v);
+      if (items.length === 0) continue;
+
+      const geo = createDistantForestGroveGeometry(v);
+      const radialArr = new Float32Array(items.length);
+      for (let i = 0; i < items.length; i++) {
+        radialArr[i] = items[i].radialT;
+      }
+      geo.setAttribute('aRadialT', new THREE.InstancedBufferAttribute(radialArr, 1));
+
+      const mesh = new THREE.InstancedMesh(geo, mat, items.length);
+      mesh.name = `storybook-distant-forest-${v}`;
+      mesh.castShadow = false;
+      mesh.receiveShadow = false;
+      mesh.frustumCulled = false;
+      mesh.raycast = () => {};
+
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        _vec3.set(it.x, it.y, it.z);
+        _quat.setFromAxisAngle(THREE.Object3D.DEFAULT_UP, it.yaw);
+        _scale.set(it.scaleX, it.scaleY, it.scaleZ);
+        _mat4.compose(_vec3, _quat, _scale);
+        mesh.setMatrixAt(i, _mat4);
+      }
+      mesh.instanceMatrix.needsUpdate = true;
+      this.scene.add(mesh);
+      this.distantForestBatches.push({ mesh, items });
+    }
+    this.updateDistantForestBeltSeasonalColors(INITIAL_WORLD_DAY);
+  }
+
+  private updateDistantForestBeltSeasonalColors(day: number): void {
+    const env = computeSeasonalEnvironment(day);
+    // Deep pine evergreen + seasonal broadleaf woodland palette harmonized with seasonal meadow hues
+    let evergreenHex = 0x345c44;
+    let broadleafHex = 0x5c8c50;
+    evergreenHex = lerpHex(evergreenHex, 0x3b6748, env.springProgress * 0.45);
+    evergreenHex = lerpHex(evergreenHex, 0x4b5c48, env.autumnProgress * 0.34);
+    evergreenHex = lerpHex(evergreenHex, 0x2d4e3d, env.winterProgress * 0.50);
+    broadleafHex = lerpHex(broadleafHex, 0x7ab05d, env.springProgress * 0.72);
+    broadleafHex = lerpHex(broadleafHex, 0xc48b48, env.autumnProgress * 0.86);
+    broadleafHex = lerpHex(broadleafHex, 0x7c7664, env.winterProgress * 0.76);
+
+    // Harmonize horizon skirt painted canopy carpet softly with seasonal meadowFarHex so seam stays seamless
+    this.horizonAtmoUniforms.uDistantForestDark.value.setHex(
+      lerpHex(evergreenHex, env.meadowFarHex, 0.26),
+    );
+    this.horizonAtmoUniforms.uDistantForestLight.value.setHex(
+      lerpHex(broadleafHex, env.meadowFarHex, 0.28),
+    );
+
+    if (this.distantForestBatches.length === 0) return;
+
+    const accentHex =
+      env.autumnProgress > 0.25
+        ? lerpHex(broadleafHex, 0xc9763c, env.autumnProgress * 0.75)
+        : env.springProgress > 0.25
+          ? lerpHex(broadleafHex, 0x9ac46c, env.springProgress * 0.55)
+          : lerpHex(evergreenHex, broadleafHex, 0.52);
+
+    for (const batch of this.distantForestBatches) {
+      for (let i = 0; i < batch.items.length; i++) {
+        const it = batch.items[i];
+        const baseHex = lerpHex(broadleafHex, evergreenHex, it.evergreenMix);
+        const variedHex =
+          it.colorVariant > 0.72
+            ? lerpHex(baseHex, accentHex, (it.colorVariant - 0.72) * 1.9)
+            : lerpHex(baseHex, evergreenHex, (0.5 - it.colorVariant) * 0.35);
+        _color.setHex(variedHex);
+        batch.mesh.setColorAt(i, _color);
+      }
+      if (batch.mesh.instanceColor) {
+        batch.mesh.instanceColor.needsUpdate = true;
+      }
+    }
+  }
+
+  private updateHorizonSkirtSeasonalColors(day: number): void {
+    this.updateDistantForestBeltSeasonalColors(day);
+    const weights = this.horizonSkirtWeights;
+    const mesh = this.horizonSkirtMesh;
+    if (!weights || !mesh) return;
+    const colorAttr = mesh.geometry.attributes.color as THREE.BufferAttribute | undefined;
+    if (!colorAttr) return;
+
+    const env = computeSeasonalEnvironment(day);
+    _colorA.setHex(env.meadowValleyHex);
+    _colorB.setHex(env.meadowSunlitHex);
+    _colorC.setHex(env.meadowFarHex);
+    const winterBlend = THREE.MathUtils.clamp(1 - env.warmth * 1.35, 0, 1);
+    const rockR = THREE.MathUtils.lerp(0xa4 / 255, 0x92 / 255, winterBlend);
+    const rockG = THREE.MathUtils.lerp(0xa4 / 255, 0x9c / 255, winterBlend);
+    const rockB = THREE.MathUtils.lerp(0x90 / 255, 0xa2 / 255, winterBlend);
+
+    const arr = colorAttr.array as Float32Array;
+    const { valley, far, patch, rock } = weights;
+    for (let i = 0; i < colorAttr.count; i++) {
+      const vt = THREE.MathUtils.clamp(valley[i] + patch[i], 0, 1);
+      let r = _colorA.r + (_colorB.r - _colorA.r) * vt;
+      let g = _colorA.g + (_colorB.g - _colorA.g) * vt;
+      let b = _colorA.b + (_colorB.b - _colorA.b) * vt;
+
+      const rt = rock[i];
+      if (rt > 0.005) {
+        r += (rockR - r) * rt;
+        g += (rockG - g) * rt;
+        b += (rockB - b) * rt;
+      }
+
+      const ft = far[i];
+      r += (_colorC.r - r) * ft;
+      g += (_colorC.g - g) * ft;
+      b += (_colorC.b - b) * ft;
 
       arr[i * 3 + 0] = r;
       arr[i * 3 + 1] = g;
@@ -4504,8 +5399,8 @@ export class StorybookWorld {
       }
     }
 
-    // 3G. Seasonal Meadow Wildflowers (4 natural seasonal bloom waves across the valley + distance culling on expanded areas)
-    const cullFlowers = this.worldAreaScale > 1.05;
+    // 3G. Seasonal Meadow Wildflowers (4 natural seasonal bloom waves across the valley + distance culling across 4x forest)
+    const cullFlowers = true;
     const flowerCullDistSq = this.areaBudget.flowerCullRadius * this.areaBudget.flowerCullRadius;
     const camX = this.camera.position.x;
     const camZ = this.camera.position.z;
@@ -4705,6 +5600,7 @@ export class StorybookWorld {
     if (force || Math.abs(day - this.lastTerrainSeasonDay) >= 1.5) {
       this.lastTerrainSeasonDay = day;
       this.updateTerrainSeasonalColors(this.terrainMesh.geometry, day);
+      this.updateHorizonSkirtSeasonalColors(day);
     }
 
     this.livingTreeCount = livingTrees;
@@ -5299,6 +6195,65 @@ export class StorybookWorld {
     this.shadowDirty = true;
   }
 
+  private getLiveCameraPitchDeg(): number {
+    const dx = this.camera.position.x - this.controls.target.x;
+    const dy = this.camera.position.y - this.controls.target.y;
+    const dz = this.camera.position.z - this.controls.target.z;
+    const horiz = Math.hypot(dx, dz);
+    const pitchRad = Math.atan2(Math.max(0.01, dy), Math.max(0.01, horiz));
+    return (pitchRad * 180) / Math.PI;
+  }
+
+  private syncDynamicHorizonFog(force = false): void {
+    if (!(this.scene.fog instanceof THREE.Fog)) return;
+    const camDist = this.camera.position.distanceTo(this.controls.target);
+    const pitchDeg = this.getLiveCameraPitchDeg();
+    if (
+      !force &&
+      Math.abs(camDist - this.lastFogSyncCamDist) < 0.15 &&
+      Math.abs(pitchDeg - this.lastFogSyncPitchDeg) < 0.15
+    ) {
+      return;
+    }
+    this.lastFogSyncCamDist = camDist;
+    this.lastFogSyncPitchDeg = pitchDeg;
+
+    const atmo = computeWeatherAtmosphere(
+      this.weather,
+      this.sunElevationDeg,
+      this.sunAzimuthDeg,
+      this.timeOfDay,
+      this.moonPhase,
+    );
+    const { fogNear, fogFar } = computeHorizonFogRange({
+      weather: this.weather,
+      baseFogNear: atmo.fogNear,
+      baseFogFar: atmo.fogFar,
+      fogNearScale: this.areaBudget.fogNearScale,
+      fogFarScale: this.areaBudget.fogFarScale,
+      rainIntensity: this.rainIntensity,
+      snowIntensity: this.snowIntensity,
+      cameraDistance: camDist,
+      cameraPitchDeg: pitchDeg,
+      skyRadius: this.areaBudget.skyRadius,
+    });
+    this.scene.fog.near = fogNear;
+    this.scene.fog.far = fogFar;
+    this.horizonAtmoUniforms.uFogRange.value.set(fogNear, fogFar);
+    if (this.cloudUniforms) {
+      this.cloudUniforms.uFogNear.value = fogNear;
+      this.cloudUniforms.uFogFar.value = fogFar;
+    }
+    if (this.pondUniforms) {
+      this.pondUniforms.uFogNear.value = fogNear;
+      this.pondUniforms.uFogFar.value = fogFar;
+    }
+    if (this.pondOverflowUniforms) {
+      this.pondOverflowUniforms.uFogNear.value = fogNear;
+      this.pondOverflowUniforms.uFogFar.value = fogFar;
+    }
+  }
+
   private applyAtmosphere(): void {
     const atmo = computeWeatherAtmosphere(
       this.weather,
@@ -5311,6 +6266,9 @@ export class StorybookWorld {
     const isNight = this.timeOfDay === 'night';
 
     const camDist = this.camera.position.distanceTo(this.controls.target);
+    const pitchDeg = this.getLiveCameraPitchDeg();
+    this.lastFogSyncCamDist = camDist;
+    this.lastFogSyncPitchDeg = pitchDeg;
     const shadowFocus = {
       x: this.controls.target.x,
       y: Math.max(4, groundHeightAt(this.controls.target.x, this.controls.target.z) + 3),
@@ -5337,16 +6295,18 @@ export class StorybookWorld {
     const rainDelta = this.weather === 'rain' ? this.rainIntensity - 1.0 : 0;
     const snowDelta = this.weather === 'snow' ? this.snowIntensity - 1.0 : 0;
     const precipDim = Math.max(0, rainDelta) * 0.16 + Math.max(0, snowDelta) * 0.10;
-    const fogNearScale = (1 - rainDelta * 0.13 - snowDelta * 0.15) * this.areaBudget.fogNearScale;
-    const fogFarScale = (1 - rainDelta * 0.18 - snowDelta * 0.20) * this.areaBudget.fogFarScale;
-    // Keep aerial top-down forest crisp while softly blending outer terrain edges into horizon mist
-    const minTopDownFogNear = Math.max(24, camDist * 1.18);
-    const effectiveFogNear = Math.max(minTopDownFogNear, atmo.fogNear * fogNearScale);
-    const maxEdgeFogFar = Math.min(
-      Math.max(effectiveFogNear + 48, atmo.fogFar * fogFarScale),
-      Math.max(effectiveFogNear + 54, this.areaBudget.terrainDepth * 0.88),
-    );
-    const effectiveFogFar = Math.max(effectiveFogNear + 36, maxEdgeFogFar);
+    const { fogNear: effectiveFogNear, fogFar: effectiveFogFar } = computeHorizonFogRange({
+      weather: this.weather,
+      baseFogNear: atmo.fogNear,
+      baseFogFar: atmo.fogFar,
+      fogNearScale: this.areaBudget.fogNearScale,
+      fogFarScale: this.areaBudget.fogFarScale,
+      rainIntensity: this.rainIntensity,
+      snowIntensity: this.snowIntensity,
+      cameraDistance: camDist,
+      cameraPitchDeg: pitchDeg,
+      skyRadius: this.areaBudget.skyRadius,
+    });
 
     this.sunLight.color.setHex(atmo.sunColorHex);
     this.sunLight.intensity = atmo.sunIntensity * (1 - precipDim);
@@ -5368,38 +6328,106 @@ export class StorybookWorld {
 
     this.renderer.toneMappingExposure = isNight ? 1.12 : 1.04;
 
+    const skyCloud = computeWeatherSkyCloudProfile({
+      weather: this.weather,
+      timeOfDay: this.timeOfDay,
+      sunElevationDeg: this.sunElevationDeg,
+      rainIntensity: this.rainIntensity,
+      snowIntensity: this.snowIntensity,
+      cloudCoverPct: this.cloudCoverPct,
+      moonPhase: this.moonPhase,
+    });
+    const unifiedHorizon = computeUnifiedHorizonMistHex(atmo, skyCloud);
+    this.cloudSpeedScale = skyCloud.cloudSpeedScale;
+    this.cloudAltitudeScale = skyCloud.cloudAltitudeScale;
+    this.cloudPuffScaleXZ = skyCloud.puffScaleXZ;
+    this.cloudPuffScaleY = skyCloud.puffScaleY;
+    this.activeCloudPuffCount = skyCloud.activePuffCount;
+
     if (this.scene.background instanceof THREE.Color) {
-      this.scene.background.setHex(atmo.skyTopHex);
+      this.scene.background.setHex(skyCloud.zenithColorHex);
     }
     if (this.scene.fog instanceof THREE.Fog) {
-      this.scene.fog.color.setHex(atmo.fogHex);
+      this.scene.fog.color.setHex(unifiedHorizon.ambientFogHex);
       this.scene.fog.near = effectiveFogNear;
       this.scene.fog.far = effectiveFogFar;
     }
+
+    // Keep distant horizon skirt & 3D distant forest canopy belt locked 1:1 to sky dome horizon mist
+    const valleyMistBaseY =
+      this.terrainPreset === 'highland' ? 8.5 : this.terrainPreset === 'plains' ? 3.2 : 4.6;
+    const valleyMistStrength =
+      this.weather === 'fog'
+        ? 0.72
+        : this.weather === 'rain'
+          ? 0.56
+          : this.weather === 'snow'
+            ? 0.48
+            : this.weather === 'cloudy'
+              ? 0.42
+              : isNight
+                ? 0.36
+                : 0.34;
+    this.horizonAtmoUniforms.uHorizonColor.value.setHex(unifiedHorizon.horizonBaseHex);
+    this.horizonAtmoUniforms.uMidSkyColor.value.setHex(skyCloud.midSkyColorHex);
+    this.horizonAtmoUniforms.uTopColor.value.setHex(skyCloud.zenithColorHex);
+    this.horizonAtmoUniforms.uWarmGlowColor.value.setHex(skyCloud.warmGlowHex);
+    this.horizonAtmoUniforms.uWarmGlowStrength.value = skyCloud.warmGlowStrength;
+    this.horizonAtmoUniforms.uSunDir.value.set(atmo.direction.x, atmo.direction.y, atmo.direction.z);
+    this.horizonAtmoUniforms.uIsNight.value = isNight ? 1.0 : 0.0;
+    this.horizonAtmoUniforms.uFogRange.value.set(effectiveFogNear, effectiveFogFar);
+    this.horizonAtmoUniforms.uValleyMistBaseY.value = valleyMistBaseY;
+    this.horizonAtmoUniforms.uValleyMistStrength.value = valleyMistStrength;
+
     if (this.skyUniforms) {
-      this.skyUniforms.uTopColor.value.setHex(atmo.skyTopHex);
-      this.skyUniforms.uHorizonColor.value.setHex(atmo.skyHorizonHex);
+      this.skyUniforms.uTopColor.value.setHex(skyCloud.zenithColorHex);
+      this.skyUniforms.uMidSkyColor.value.setHex(skyCloud.midSkyColorHex);
+      this.skyUniforms.uHorizonColor.value.setHex(unifiedHorizon.horizonBaseHex);
+      this.skyUniforms.uWarmGlowColor.value.setHex(skyCloud.warmGlowHex);
+      this.skyUniforms.uWarmGlowStrength.value = skyCloud.warmGlowStrength;
       this.skyUniforms.uSunDir.value.set(atmo.direction.x, atmo.direction.y, atmo.direction.z);
       this.skyUniforms.uSunColor.value.setHex(atmo.sunColorHex);
       this.skyUniforms.uSunGlowStrength.value = atmo.sunGlowStrength;
       this.skyUniforms.uIsNight.value = isNight ? 1.0 : 0.0;
       this.skyUniforms.uMoonIllumination.value = lunar.illumination;
+      this.skyUniforms.uCloudCoverage.value = skyCloud.cloudCoverage;
+      this.skyUniforms.uCloudOpacity.value = skyCloud.cloudOpacity;
+      this.skyUniforms.uCloudLightColor.value.setHex(skyCloud.cloudLightHex);
+      this.skyUniforms.uCloudShadowColor.value.setHex(skyCloud.cloudShadowHex);
+      this.skyUniforms.uCloudRimColor.value.setHex(skyCloud.cloudRimHex);
+      this.skyUniforms.uCloudSoftness.value = skyCloud.cloudSoftness;
+    }
+    if (this.cloudUniforms) {
+      this.cloudUniforms.uSunDir.value.set(atmo.direction.x, atmo.direction.y, atmo.direction.z);
+      this.cloudUniforms.uLightColor.value.setHex(skyCloud.cloudLightHex);
+      this.cloudUniforms.uShadowColor.value.setHex(skyCloud.cloudShadowHex);
+      this.cloudUniforms.uRimColor.value.setHex(skyCloud.cloudRimHex);
+      this.cloudUniforms.uOpacity.value = skyCloud.cloudOpacity;
+      this.cloudUniforms.uFogColor.value.setHex(unifiedHorizon.horizonBaseHex);
+      this.cloudUniforms.uWarmGlowColor.value.setHex(skyCloud.warmGlowHex);
+      this.cloudUniforms.uWarmGlowStrength.value = skyCloud.warmGlowStrength;
+      this.cloudUniforms.uFogNear.value = effectiveFogNear;
+      this.cloudUniforms.uFogFar.value = effectiveFogFar;
+    }
+    if (this.cloudBatches.length > 0) {
+      this.updateStorybookClouds(this.elapsed);
     }
     if (this.moonDiscMesh && this.moonUniforms) {
       this.moonDiscMesh.visible = isNight;
       if (isNight) {
         const moonDist = this.areaBudget.moonDistance;
         this.moonDiscMesh.position.set(
-          atmo.direction.x * moonDist,
+          this.camera.position.x + atmo.direction.x * moonDist,
           atmo.direction.y * moonDist,
-          atmo.direction.z * moonDist,
+          this.camera.position.z + atmo.direction.z * moonDist,
         );
         this.moonDiscMesh.lookAt(this.camera.position);
         this.moonUniforms.uMoonPhase.value = lunar.phase;
         this.moonUniforms.uIllumination.value = lunar.illumination;
         this.moonUniforms.uVisibility.value = atmo.sunGlowStrength;
-        this.moonUniforms.uSkyTopColor.value.setHex(atmo.skyTopHex);
-        this.moonUniforms.uSkyHorizonColor.value.setHex(atmo.skyHorizonHex);
+        this.moonUniforms.uSkyTopColor.value.setHex(skyCloud.zenithColorHex);
+        this.moonUniforms.uSkyMidColor.value.setHex(skyCloud.midSkyColorHex);
+        this.moonUniforms.uSkyHorizonColor.value.setHex(unifiedHorizon.horizonBaseHex);
       }
     }
     if (this.starField && this.starMat) {
@@ -5470,7 +6498,9 @@ export class StorybookWorld {
     this.pondUniforms.uSunColor.value.setHex(atmo.sunColorHex);
     this.pondUniforms.uSunIntensity.value = isNight ? atmo.sunIntensity * 1.45 : atmo.sunIntensity;
     const sceneFog = this.scene.fog instanceof THREE.Fog ? this.scene.fog : null;
-    this.pondUniforms.uFogColor.value.setHex(atmo.fogHex);
+    this.pondUniforms.uFogColor.value.copy(
+      sceneFog ? sceneFog.color : this.horizonAtmoUniforms.uHorizonColor.value,
+    );
     this.pondUniforms.uFogNear.value = sceneFog ? sceneFog.near : atmo.fogNear;
     this.pondUniforms.uFogFar.value = sceneFog ? sceneFog.far : atmo.fogFar;
     this.pondUniforms.uRainIntensity.value =
@@ -5551,6 +6581,14 @@ export class StorybookWorld {
     this.emitHud();
   }
 
+  public setCloudCover(cloudCoverPct: number | null): void {
+    this.cloudCoverPct =
+      typeof cloudCoverPct === 'number' && Number.isFinite(cloudCoverPct)
+        ? Math.max(0, Math.min(100, cloudCoverPct))
+        : null;
+    this.applyAtmosphere();
+  }
+
   public setRainIntensity(intensity: number): void {
     this.rainIntensity = clampPrecipitationIntensity(intensity);
     this.particles.setPrecipitationIntensity(this.rainIntensity, this.snowIntensity);
@@ -5587,26 +6625,464 @@ export class StorybookWorld {
     out.set(camX, safeY, camZ);
   }
 
-  public setTopDownCameraAngle(
-    pitchDeg: number,
-    yawDeg: number,
-    zoom: number,
-    immediate = false,
-  ): void {
-    const clamped = clampTopDownCameraParams(pitchDeg, yawDeg, zoom);
-    this.topDownPitchDeg = clamped.pitchDeg;
-    this.topDownYawDeg = clamped.yawDeg;
-    this.topDownZoom = clamped.zoom;
-    this.animalFollowTarget = null;
-    this.cameraPreset = 'overlook';
+  private isParallelMultiScreen(): boolean {
+    return (
+      this.cameraViewMode === 'parallel' &&
+      Boolean(this.viewportSlice && this.viewportSlice.screenCount > 1)
+    );
+  }
 
-    const pose = computeTopDownCameraPose(
+  private getSpanAspect(): number {
+    if (!this.isParallelMultiScreen() && this.viewportSlice && this.viewportSlice.screenCount > 1) {
+      return Math.max(0.2, this.viewportSlice.fullWidth / Math.max(1, this.viewportSlice.fullHeight));
+    }
+    if (this.viewportSlice) {
+      return Math.max(0.2, this.viewportSlice.width / Math.max(1, this.viewportSlice.height));
+    }
+    const width = Math.max(this.container.clientWidth, 320);
+    const height = Math.max(this.container.clientHeight, 320);
+    return width / height;
+  }
+
+  private computeParallelBasePose() {
+    const vpOffset = { x: this.viewpointX, z: this.viewpointZ };
+    // Always use canonical 16:9 aspect in parallel mode so every screen—regardless of its
+    // individual aspect ratio (16:10 MacBook vs 21:9 ultrawide)—shares identical fov & distance.
+    const basePose = computeTopDownCameraPose(
       this.topDownPitchDeg,
       this.topDownYawDeg,
       this.topDownZoom,
       this.terrainPreset,
       this.worldAreaScale,
+      16 / 9,
+      vpOffset,
+      groundHeightAt,
     );
+
+    const slice = this.viewportSlice;
+    if (!slice) return basePose;
+
+    const screens =
+      slice.allScreens && slice.allScreens.length > 0
+        ? slice.allScreens
+        : [
+            {
+              screenKey: slice.screenKey,
+              isPrimary: slice.isPrimary,
+              offsetX: slice.offsetX,
+              offsetY: slice.offsetY,
+              width: slice.width,
+              height: slice.height,
+            },
+          ];
+
+    // Compute one shared terrain clearance lift across all screens so low-pitch views never
+    // clip hillsides while every monitor stays at the exact same altitude and horizon plane.
+    let sharedLiftY = 0;
+    for (let i = 0; i < screens.length; i++) {
+      const p = computeParallelViewportCameraPose(
+        basePose,
+        screens[i],
+        slice.fullWidth,
+        slice.fullHeight,
+      );
+      const minCamY = groundHeightAt(p.position[0], p.position[2]) + 2.8;
+      if (minCamY > p.position[1]) {
+        sharedLiftY = Math.max(sharedLiftY, minCamY - p.position[1]);
+      }
+    }
+
+    if (sharedLiftY > 0.001) {
+      return {
+        ...basePose,
+        position: [
+          basePose.position[0],
+          basePose.position[1] + sharedLiftY,
+          basePose.position[2],
+        ] as [number, number, number],
+        target: [
+          basePose.target[0],
+          basePose.target[1] + sharedLiftY,
+          basePose.target[2],
+        ] as [number, number, number],
+      };
+    }
+    return basePose;
+  }
+
+  private computeActiveCameraPose() {
+    if (this.isParallelMultiScreen() && this.viewportSlice) {
+      const basePose = this.computeParallelBasePose();
+      return computeParallelViewportCameraPose(
+        basePose,
+        this.viewportSlice,
+        this.viewportSlice.fullWidth,
+        this.viewportSlice.fullHeight,
+      );
+    }
+    const vpOffset = { x: this.viewpointX, z: this.viewpointZ };
+    return computeTopDownCameraPose(
+      this.topDownPitchDeg,
+      this.topDownYawDeg,
+      this.topDownZoom,
+      this.terrainPreset,
+      this.worldAreaScale,
+      this.getSpanAspect(),
+      vpOffset,
+      groundHeightAt,
+    );
+  }
+
+  private syncParallelPeerCameras(): void {
+    const slice = this.viewportSlice;
+    if (!this.isParallelMultiScreen() || !slice) {
+      this.parallelPeerCameras = [];
+      return;
+    }
+
+    const screens =
+      slice.allScreens && slice.allScreens.length > 0
+        ? slice.allScreens
+        : [
+            {
+              screenKey: slice.screenKey,
+              isPrimary: slice.isPrimary,
+              offsetX: slice.offsetX,
+              offsetY: slice.offsetY,
+              width: slice.width,
+              height: slice.height,
+            },
+          ];
+
+    const sharedBasePose = this.computeParallelBasePose();
+    const peers: Array<{
+      screenKey: string;
+      camera: THREE.PerspectiveCamera;
+      obstacles: DesktopObstacleRect[];
+    }> = [];
+
+    for (let i = 0; i < screens.length; i++) {
+      const s = screens[i];
+      const screenAspect = Math.max(0.2, s.width / Math.max(1, s.height));
+      const peerPose = computeParallelViewportCameraPose(
+        sharedBasePose,
+        s,
+        slice.fullWidth,
+        slice.fullHeight,
+      );
+      const existing = this.parallelPeerCameras.find((p) => p.screenKey === s.screenKey);
+      const peerCam =
+        existing?.camera ??
+        new THREE.PerspectiveCamera(peerPose.fov, screenAspect, 0.25, this.camera.far);
+      peerCam.fov = peerPose.fov;
+      peerCam.aspect = screenAspect;
+      peerCam.near = 0.25;
+      peerCam.far = this.camera.far;
+      peerCam.clearViewOffset();
+      peerCam.position.set(...peerPose.position);
+      peerCam.lookAt(...peerPose.target);
+      peerCam.updateProjectionMatrix();
+      peerCam.updateMatrixWorld();
+
+      const rawObs = this.obstaclesByScreen[s.screenKey] ?? [];
+      const contentObs = rawObs.filter((obs) => obs.kind !== 'menubar' && obs.kind !== 'dock');
+      peers.push({ screenKey: s.screenKey, camera: peerCam, obstacles: contentObs });
+    }
+
+    this.parallelPeerCameras = peers;
+  }
+
+  private getActiveProjectionCamera(): THREE.PerspectiveCamera {
+    if (!this.isParallelMultiScreen() && this.viewportSlice && this.viewportSlice.screenCount > 1) {
+      return this.fullSpanCamera;
+    }
+    return this.camera;
+  }
+
+  private syncFullSpanCamera(): void {
+    this.fullSpanCamera.position.copy(this.camera.position);
+    this.fullSpanCamera.quaternion.copy(this.camera.quaternion);
+    this.fullSpanCamera.updateMatrixWorld();
+  }
+
+  private updateCameraProjectionAndOffset(): void {
+    const width = Math.max(this.container.clientWidth, 320);
+    const height = Math.max(this.container.clientHeight, 320);
+    const slice = this.viewportSlice;
+
+    if (!this.isParallelMultiScreen() && slice && slice.screenCount > 1) {
+      const fullAspect = Math.max(0.2, slice.fullWidth / Math.max(1, slice.fullHeight));
+      this.camera.fov = this.currentTopDownFov;
+      this.camera.aspect = fullAspect;
+      this.camera.setViewOffset(
+        slice.fullWidth,
+        slice.fullHeight,
+        slice.offsetX,
+        slice.offsetY,
+        slice.width,
+        slice.height,
+      );
+      this.camera.updateProjectionMatrix();
+
+      this.fullSpanCamera.fov = this.currentTopDownFov;
+      this.fullSpanCamera.aspect = fullAspect;
+      this.fullSpanCamera.clearViewOffset();
+      this.fullSpanCamera.updateProjectionMatrix();
+    } else {
+      const localAspect =
+        slice && slice.height > 0 ? Math.max(0.2, slice.width / slice.height) : width / height;
+      this.camera.fov = this.currentTopDownFov;
+      this.camera.aspect = this.isParallelMultiScreen() ? localAspect : width / height;
+      this.camera.clearViewOffset();
+      this.camera.updateProjectionMatrix();
+
+      this.fullSpanCamera.fov = this.currentTopDownFov;
+      this.fullSpanCamera.aspect = this.camera.aspect;
+      this.fullSpanCamera.clearViewOffset();
+      this.fullSpanCamera.updateProjectionMatrix();
+    }
+    this.syncFullSpanCamera();
+    this.syncParallelPeerCameras();
+  }
+
+  public setEcosystemSyncEmitter(cb?: (snapshot: EcosystemSyncSnapshot) => void): void {
+    this.onEcosystemSyncEmit = cb;
+  }
+
+  public setViewportSlice(slice: DesktopViewportSlicePayload | null): void {
+    this.viewportSlice = slice;
+    this.isFollowerViewport = Boolean(slice && slice.screenCount > 1 && !slice.isPrimary);
+    if (this.isFollowerViewport) {
+      // Only the primary display emits ambient audio to prevent doubled echo across screens
+      this.audio.setEnabled(false);
+    }
+
+    const pose = this.computeActiveCameraPose();
+    this.currentTopDownFov = pose.fov;
+    const neededFar = Math.max(this.areaBudget.cameraFar, Math.round(pose.distance * 2.8 + 200));
+    this.camera.far = neededFar;
+    this.fullSpanCamera.far = neededFar;
+    _targetPos.set(...pose.position);
+    _targetLook.set(...pose.target);
+    this.camera.position.copy(_targetPos);
+    this.controls.target.copy(_targetLook);
+    this.cameraTransitionActive = false;
+    this.controls.update();
+    this.updateCameraProjectionAndOffset();
+    this.applyAtmosphere();
+    this.recomputeWorldFootprintsAndTreeAvoidance(true);
+    this.emitHud();
+  }
+
+  public exportEcosystemSyncSnapshot(): EcosystemSyncSnapshot {
+    return {
+      elapsed: this.elapsed,
+      worldDay: this.worldDay,
+      windPhase: this.windPhase,
+      snowDepth: this.snowDepth,
+      pondWaterDelta: this.pondHydrology.waterDelta,
+      pondOverflow: this.pondHydrology.overflowExtent,
+      fox: {
+        x: this.foxState.x,
+        z: this.foxState.z,
+        yaw: this.foxState.yaw,
+        activity: this.foxState.activity,
+        gaitPhase: this.foxState.gaitPhase,
+        targetX: this.foxState.targetX,
+        targetZ: this.foxState.targetZ,
+      },
+      deer: {
+        x: this.deerState.x,
+        z: this.deerState.z,
+        yaw: this.deerState.yaw,
+        activity: this.deerState.activity,
+        gaitPhase: this.deerState.gaitPhase,
+        targetX: this.deerState.targetX,
+        targetZ: this.deerState.targetZ,
+      },
+      rabbits: this.rabbitStates.map((r) => ({
+        x: r.x,
+        z: r.z,
+        yaw: r.yaw,
+        activity: r.activity,
+        gaitPhase: r.hopPhase,
+        targetX: r.targetX,
+        targetZ: r.targetZ,
+      })),
+      sparrows: this.sparrowStates.map((s) => ({
+        x: s.x,
+        y: s.y,
+        z: s.z,
+        yaw: s.yaw,
+        activity: s.activity,
+        gaitPhase: s.wingPhase,
+        targetX: s.targetX,
+        targetY: s.targetY,
+        targetZ: s.targetZ,
+        perchId: s.perchId ?? null,
+      })),
+      owls: this.owlStates.map((o) => ({
+        x: o.x,
+        y: o.y,
+        z: o.z,
+        yaw: o.yaw,
+        activity: o.activity,
+        gaitPhase: o.wingPhase,
+        targetX: o.targetX,
+        targetY: o.targetY,
+        targetZ: o.targetZ,
+        perchId: o.perchId ?? null,
+      })),
+      hedgehogs: this.hedgehogStates.map((h) => ({
+        x: h.x,
+        z: h.z,
+        yaw: h.yaw,
+        activity: h.activity,
+        gaitPhase: h.gaitPhase,
+        targetX: h.targetX,
+        targetZ: h.targetZ,
+      })),
+    };
+  }
+
+  public applyEcosystemSyncSnapshot(snapshot: EcosystemSyncSnapshot): void {
+    if (!this.isFollowerViewport) return;
+
+    const blend = (cur: number, target: number, snapDist = 2.2): number => {
+      if (!Number.isFinite(target)) return cur;
+      if (Math.abs(target - cur) > snapDist) return target;
+      return cur + (target - cur) * 0.45;
+    };
+    const blendAngle = (cur: number, target: number): number => {
+      if (!Number.isFinite(target)) return cur;
+      let diff = target - cur;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      return Math.abs(diff) > 1.2 ? target : cur + diff * 0.45;
+    };
+
+    if (Number.isFinite(snapshot.worldDay) && Math.abs(snapshot.worldDay - this.worldDay) > 0.05) {
+      this.worldDay = snapshot.worldDay;
+      this.updateEcologyVisuals(true);
+    }
+    if (Number.isFinite(snapshot.elapsed)) {
+      this.elapsed = snapshot.elapsed;
+    }
+    if (Number.isFinite(snapshot.windPhase)) {
+      this.windPhase = snapshot.windPhase;
+      this.forestWindUniforms.uWindPhase.value = snapshot.windPhase;
+    }
+    if (Number.isFinite(snapshot.snowDepth)) {
+      this.snowDepth = snapshot.snowDepth;
+    }
+    if (Number.isFinite(snapshot.pondWaterDelta) && Number.isFinite(snapshot.pondOverflow)) {
+      this.pondHydrology = {
+        ...this.pondHydrology,
+        waterDelta: snapshot.pondWaterDelta,
+        overflowExtent: snapshot.pondOverflow,
+      };
+    }
+
+    const syncGround = (
+      state: { x: number; z: number; yaw: number; activity: string; targetX?: number; targetZ?: number },
+      pose: SyncedAnimalPose,
+    ) => {
+      const dist = Math.hypot(pose.x - state.x, pose.z - state.z);
+      if (dist > 2.2) {
+        state.x = pose.x;
+        state.z = pose.z;
+      } else {
+        state.x = blend(state.x, pose.x);
+        state.z = blend(state.z, pose.z);
+      }
+      state.yaw = blendAngle(state.yaw, pose.yaw);
+      state.activity = pose.activity;
+      if (typeof pose.targetX === 'number' && Number.isFinite(pose.targetX)) {
+        state.targetX = pose.targetX;
+      }
+      if (typeof pose.targetZ === 'number' && Number.isFinite(pose.targetZ)) {
+        state.targetZ = pose.targetZ;
+      }
+    };
+
+    syncGround(this.foxState, snapshot.fox);
+    this.foxState.gaitPhase = snapshot.fox.gaitPhase;
+
+    syncGround(this.deerState, snapshot.deer);
+    this.deerState.gaitPhase = snapshot.deer.gaitPhase;
+
+    for (let i = 0; i < Math.min(this.rabbitStates.length, snapshot.rabbits.length); i++) {
+      syncGround(this.rabbitStates[i], snapshot.rabbits[i]);
+      this.rabbitStates[i].hopPhase = snapshot.rabbits[i].gaitPhase;
+    }
+
+    for (let i = 0; i < Math.min(this.sparrowStates.length, snapshot.sparrows.length); i++) {
+      const st = this.sparrowStates[i];
+      const sp = snapshot.sparrows[i];
+      syncGround(st, sp);
+      if (typeof sp.y === 'number' && Number.isFinite(sp.y)) {
+        st.y = blend(st.y, sp.y, 1.8);
+      }
+      if (typeof sp.targetY === 'number' && Number.isFinite(sp.targetY)) {
+        st.targetY = sp.targetY;
+      }
+      st.wingPhase = sp.gaitPhase;
+      st.perchId = sp.perchId ?? undefined;
+    }
+
+    for (let i = 0; i < Math.min(this.owlStates.length, snapshot.owls.length); i++) {
+      const st = this.owlStates[i];
+      const op = snapshot.owls[i];
+      syncGround(st, op);
+      if (typeof op.y === 'number' && Number.isFinite(op.y)) {
+        st.y = blend(st.y, op.y, 1.8);
+      }
+      if (typeof op.targetY === 'number' && Number.isFinite(op.targetY)) {
+        st.targetY = op.targetY;
+      }
+      st.wingPhase = op.gaitPhase;
+      st.perchId = op.perchId ?? undefined;
+    }
+
+    for (let i = 0; i < Math.min(this.hedgehogStates.length, snapshot.hedgehogs.length); i++) {
+      syncGround(this.hedgehogStates[i], snapshot.hedgehogs[i]);
+      this.hedgehogStates[i].gaitPhase = snapshot.hedgehogs[i].gaitPhase;
+    }
+  }
+
+  public setTopDownCameraAngle(
+    pitchDeg: number,
+    yawDeg: number,
+    zoom: number,
+    immediate = false,
+    viewMode?: CameraViewMode,
+    viewpointX?: number,
+    viewpointZ?: number,
+  ): void {
+    const clamped = clampTopDownCameraParams(pitchDeg, yawDeg, zoom);
+    this.topDownPitchDeg = clamped.pitchDeg;
+    this.topDownYawDeg = clamped.yawDeg;
+    this.topDownZoom = clamped.zoom;
+    if (viewMode === 'parallel' || viewMode === 'single') {
+      this.cameraViewMode = viewMode;
+    }
+    if (typeof viewpointX === 'number' || typeof viewpointZ === 'number') {
+      const vp = clampViewpointOffset(
+        viewpointX ?? this.viewpointX,
+        viewpointZ ?? this.viewpointZ,
+      );
+      this.viewpointX = vp.x;
+      this.viewpointZ = vp.z;
+    }
+    this.animalFollowTarget = null;
+    this.cameraPreset = 'overlook';
+
+    const pose = this.computeActiveCameraPose();
+    this.currentTopDownFov = pose.fov;
+    const neededFar = Math.max(this.areaBudget.cameraFar, Math.round(pose.distance * 2.8 + 200));
+    this.camera.far = neededFar;
+    this.fullSpanCamera.far = neededFar;
+    this.updateCameraProjectionAndOffset();
     _targetPos.set(...pose.position);
     _targetLook.set(...pose.target);
 
@@ -5615,6 +7091,8 @@ export class StorybookWorld {
       this.controls.target.copy(_targetLook);
       this.cameraTransitionActive = false;
       this.controls.update();
+      this.syncFullSpanCamera();
+      this.syncParallelPeerCameras();
       this.applyAtmosphere();
       this.recomputeWorldFootprintsAndTreeAvoidance(true);
     } else {
@@ -5714,6 +7192,11 @@ export class StorybookWorld {
   }
 
   public setAudioEnabled(enabled: boolean): void {
+    if (this.isFollowerViewport) {
+      this.audio.setEnabled(false);
+      this.emitHud();
+      return;
+    }
     this.audio.updateScene(0, this.buildSoundscapeState(0));
     this.audio.setEnabled(enabled);
     this.emitHud();
@@ -6078,15 +7561,34 @@ export class StorybookWorld {
   public setDesktopAvoidance(
     obstacles: ReadonlyArray<DesktopObstacleRect>,
     enabled: boolean,
+    globalObstacles?: ReadonlyArray<DesktopObstacleRect>,
+    obstaclesByScreen?: Record<string, DesktopObstacleRect[]>,
   ): DesktopAvoidanceLayout {
     const layout = computeDesktopAvoidanceLayout(obstacles, enabled);
     this.desktopObstacles = layout.obstacles;
+    this.desktopContentObstacles = layout.obstacles.filter(
+      (obs) => obs.kind !== 'menubar' && obs.kind !== 'dock',
+    );
+    if (obstaclesByScreen) {
+      this.obstaclesByScreen = obstaclesByScreen;
+    }
+    const isMultiScreen = Boolean(this.viewportSlice && this.viewportSlice.screenCount > 1);
+    const sourceGlobal =
+      isMultiScreen && globalObstacles && globalObstacles.length > 0
+        ? globalObstacles
+        : this.desktopContentObstacles;
+    this.globalContentObstacles = sourceGlobal.filter(
+      (obs) => obs.kind !== 'menubar' && obs.kind !== 'dock',
+    );
     this.desktopAvoidanceEnabled = layout.enabled;
-    // Top-down wallpaper fills the entire desktop naturally (no camera.setViewOffset skew);
-    // trees and woodland animals actively clear space beneath desktop icons in world space.
-    this.camera.clearViewOffset();
+    // Top-down wallpaper fills the entire desktop span seamlessly;
+    // trees and woodland animals actively clear space beneath desktop icons in world/screen space.
+    this.updateCameraProjectionAndOffset();
     this.recomputeWorldFootprintsAndTreeAvoidance(true);
-    if (this.desktopAvoidanceEnabled && this.desktopObstacles.length > 0) {
+    if (
+      this.desktopAvoidanceEnabled &&
+      (this.globalContentObstacles.length > 0 || Object.keys(this.obstaclesByScreen).length > 0)
+    ) {
       this.animalAvoidanceTimer = 0.65;
     }
     this.emitHud();
@@ -6094,31 +7596,52 @@ export class StorybookWorld {
   }
 
   private getCameraFootprintSignature(): string {
-    const p = this.camera.position;
+    const cam = this.getActiveProjectionCamera();
+    const p = cam.position;
     const t = this.controls.target;
     return (
-      `${Math.round(p.x * 4)}:${Math.round(p.y * 4)}:${Math.round(p.z * 4)}|` +
-      `${Math.round(t.x * 4)}:${Math.round(t.z * 4)}|` +
-      `${Math.round(this.camera.aspect * 100)}`
+      `${this.cameraViewMode}:${Math.round(this.viewpointX * 10)}:${Math.round(this.viewpointZ * 10)}|` +
+      `${Math.round(p.x * 10)}:${Math.round(p.y * 10)}:${Math.round(p.z * 10)}|` +
+      `${Math.round(t.x * 10)}:${Math.round(t.y * 10)}:${Math.round(t.z * 10)}|` +
+      `${Math.round(cam.fov * 10)}:${Math.round(cam.aspect * 1000)}`
     );
   }
 
-  private projectScreenUvToGround(
+  private projectWorldToUvWithCamera(
+    x: number,
+    y: number,
+    z: number,
+    cam: THREE.PerspectiveCamera,
+  ): { u: number; v: number; inFront: boolean } {
+    this.projScratch.set(x, y, z).project(cam);
+    const inFront =
+      Number.isFinite(this.projScratch.x) &&
+      Number.isFinite(this.projScratch.y) &&
+      Number.isFinite(this.projScratch.z) &&
+      this.projScratch.z >= -1 &&
+      this.projScratch.z <= 1;
+    const { u, v } = ndcToScreenUv(this.projScratch.x, this.projScratch.y);
+    return { u, v, inFront };
+  }
+
+  private projectScreenUvToGroundWithCamera(
     screenU: number,
     screenV: number,
+    cam: THREE.PerspectiveCamera,
   ): { x: number; z: number } | null {
     const ndcX = screenU * 2 - 1;
     const ndcY = 1 - screenV * 2;
     this.avoidRayNdc.set(ndcX, ndcY);
-    this.raycaster.setFromCamera(this.avoidRayNdc, this.camera);
+    this.raycaster.setFromCamera(this.avoidRayNdc, cam);
     const { origin, direction } = this.raycaster.ray;
-    if (!Number.isFinite(direction.y) || direction.y >= -0.03) {
+    if (!Number.isFinite(direction.y) || direction.y >= -0.015) {
       return null;
     }
 
     const refY = this.controls.target.y;
+    const maxRayDist = Math.max(1200, this.areaBudget.cameraFar * 0.65);
     let t = (refY - origin.y) / direction.y;
-    if (!Number.isFinite(t) || t <= 0.5 || t > 260) {
+    if (!Number.isFinite(t) || t <= 0.5 || t > maxRayDist) {
       return null;
     }
 
@@ -6128,7 +7651,7 @@ export class StorybookWorld {
     for (let iter = 0; iter < 2; iter++) {
       const gy = groundHeightAt(hitX, hitZ);
       const nextT = (gy - origin.y) / direction.y;
-      if (!Number.isFinite(nextT) || nextT <= 0.5 || nextT > 260) break;
+      if (!Number.isFinite(nextT) || nextT <= 0.5 || nextT > maxRayDist) break;
       t = nextT;
       hitX = origin.x + direction.x * t;
       hitZ = origin.z + direction.z * t;
@@ -6147,6 +7670,8 @@ export class StorybookWorld {
   }
 
   private recomputeWorldFootprintsAndTreeAvoidance(force = false): void {
+    this.syncFullSpanCamera();
+    this.syncParallelPeerCameras();
     this.camera.updateMatrixWorld();
     const sig = this.getCameraFootprintSignature();
     if (!force && sig === this.lastFootprintCamSignature) {
@@ -6154,7 +7679,17 @@ export class StorybookWorld {
     }
     this.lastFootprintCamSignature = sig;
 
-    if (!this.desktopAvoidanceEnabled || this.desktopObstacles.length === 0) {
+    const useParallelPeers = this.isParallelMultiScreen() && this.parallelPeerCameras.length > 1;
+    const activeObstacles =
+      !this.isParallelMultiScreen() && this.viewportSlice && this.viewportSlice.screenCount > 1
+        ? this.globalContentObstacles
+        : this.desktopContentObstacles;
+
+    const hasAnyObstacles = useParallelPeers
+      ? this.parallelPeerCameras.some((peer) => peer.obstacles.length > 0)
+      : activeObstacles.length > 0;
+
+    if (!this.desktopAvoidanceEnabled || !hasAnyObstacles) {
       this.worldObstacleFootprints = [];
       this.resetAllTreeAvoidanceTargets();
       this.refreshVisibleBirdPerches();
@@ -6162,20 +7697,87 @@ export class StorybookWorld {
       return;
     }
 
-    this.worldObstacleFootprints = projectDesktopObstaclesToWorldFootprints(
-      this.desktopObstacles,
-      (u, v) => this.projectScreenUvToGround(u, v),
-      { includeDock: false, maxHalfExtent: 15.5, minHalfExtent: 1.05 },
-    );
+    if (useParallelPeers) {
+      const combinedFootprints: WorldObstacleFootprint[] = [];
+      for (const peer of this.parallelPeerCameras) {
+        if (peer.obstacles.length === 0) continue;
+        const fps = projectDesktopObstaclesToWorldFootprints(
+          peer.obstacles,
+          (u, v) => this.projectScreenUvToGroundWithCamera(u, v, peer.camera),
+          { includeDock: false, maxHalfExtent: 15.5, minHalfExtent: 0.9 },
+        );
+        combinedFootprints.push(...fps);
+      }
+      this.worldObstacleFootprints = combinedFootprints;
+    } else {
+      const cam = this.getActiveProjectionCamera();
+      this.worldObstacleFootprints = projectDesktopObstaclesToWorldFootprints(
+        activeObstacles,
+        (u, v) => this.projectScreenUvToGroundWithCamera(u, v, cam),
+        { includeDock: false, maxHalfExtent: 15.5, minHalfExtent: 0.9 },
+      );
+    }
 
-    const footprints = this.worldObstacleFootprints;
-    const avoidOpts = {
-      isBlockedGround: (x: number, z: number) =>
-        isNearPond(x, z, 1.55) ||
-        x < WORLD_BOUNDS.minX + 6 ||
-        x > WORLD_BOUNDS.maxX - 6 ||
-        z < WORLD_BOUNDS.minZ + 6 ||
-        z > WORLD_BOUNDS.maxZ - 6,
+    const isBlockedGround = (x: number, z: number) =>
+      isNearPond(x, z, 1.55) ||
+      x < WORLD_BOUNDS.minX + 6 ||
+      x > WORLD_BOUNDS.maxX - 6 ||
+      z < WORLD_BOUNDS.minZ + 6 ||
+      z > WORLD_BOUNDS.maxZ - 6;
+
+    const evalTreeAvoidance = (
+      baseX: number,
+      baseY: number,
+      baseZ: number,
+      treeHeight: number,
+      canopyRadius: number,
+    ) => {
+      if (useParallelPeers) {
+        let chosen = {
+          offsetX: 0,
+          offsetZ: 0,
+          scaleFactor: 1,
+          affected: false,
+          hidden: false,
+        };
+        for (const peer of this.parallelPeerCameras) {
+          if (peer.obstacles.length === 0) continue;
+          const res = computeScreenSpaceTreeAvoidance({
+            baseX,
+            baseY,
+            baseZ,
+            treeHeight,
+            canopyRadius,
+            obstacles: peer.obstacles,
+            projectWorldToUv: (x, y, z) =>
+              this.projectWorldToUvWithCamera(x, y, z, peer.camera),
+            unprojectUvToGround: (u, v) =>
+              this.projectScreenUvToGroundWithCamera(u, v, peer.camera),
+            groundHeightAt,
+            isBlockedGround,
+          });
+          if (!res.affected) continue;
+          if (!chosen.affected || res.scaleFactor < chosen.scaleFactor) {
+            chosen = res;
+          }
+          if (chosen.hidden) break;
+        }
+        return chosen;
+      }
+
+      const cam = this.getActiveProjectionCamera();
+      return computeScreenSpaceTreeAvoidance({
+        baseX,
+        baseY,
+        baseZ,
+        treeHeight,
+        canopyRadius,
+        obstacles: activeObstacles,
+        projectWorldToUv: (x, y, z) => this.projectWorldToUvWithCamera(x, y, z, cam),
+        unprojectUvToGround: (u, v) => this.projectScreenUvToGroundWithCamera(u, v, cam),
+        groundHeightAt,
+        isBlockedGround,
+      });
     };
 
     let affectedCount = 0;
@@ -6183,16 +7785,17 @@ export class StorybookWorld {
 
     const applyToBatch = <T extends DispersalCache>(
       items: T[],
-      getRadius: (item: T) => number,
+      getDims: (item: T) => { treeHeight: number; canopyRadius: number },
     ) => {
       for (let i = 0; i < items.length; i++) {
         const item = items[i];
-        const res = computeTreeAvoidanceTransform(
+        const { treeHeight, canopyRadius } = getDims(item);
+        const res = evalTreeAvoidance(
           item.curX,
+          groundHeightAt(item.curX, item.curZ),
           item.curZ,
-          getRadius(item),
-          footprints,
-          avoidOpts,
+          treeHeight,
+          canopyRadius,
         );
         item.targetAvoidOffsetX = res.offsetX;
         item.targetAvoidOffsetZ = res.offsetZ;
@@ -6203,36 +7806,60 @@ export class StorybookWorld {
     };
 
     for (const batch of this.evergreenBushBatches) {
-      applyToBatch(batch.items, (it) => Math.max(0.65, it.placement.scaleX * 0.42));
+      applyToBatch(batch.items, (it) => ({
+        treeHeight: Math.max(1.2, it.placement.scaleY * 1.45),
+        canopyRadius: Math.max(0.55, Math.max(it.placement.scaleX, it.placement.scaleZ) * 0.45),
+      }));
     }
     for (const batch of this.deciduousWoodlandBatches) {
-      applyToBatch(batch.items, (it) => Math.max(0.85, it.placement.scaleX * 0.52));
+      applyToBatch(batch.items, (it) => ({
+        treeHeight: Math.max(2.6, it.placement.scaleY * 2.2),
+        canopyRadius: Math.max(0.75, Math.max(it.placement.scaleX, it.placement.scaleZ) * 0.52),
+      }));
     }
     for (const batch of this.cypressBatches) {
-      applyToBatch(batch.items, (it) => Math.max(0.75, it.placement.radius * 0.92));
+      applyToBatch(batch.items, (it) => ({
+        treeHeight: Math.max(3.5, it.placement.height * 1.02),
+        canopyRadius: Math.max(0.65, it.placement.radius * 0.95),
+      }));
     }
     for (const batch of this.smallEvergreenBatches) {
-      applyToBatch(batch.items, (it) => Math.max(0.85, it.placement.scale * 0.92));
+      applyToBatch(batch.items, (it) => ({
+        treeHeight: Math.max(2.8, it.placement.scale * 3.4),
+        canopyRadius: Math.max(0.75, it.placement.scale * 0.95),
+      }));
     }
     for (const batch of this.smallDeciduousBatches) {
-      applyToBatch(batch.items, (it) => Math.max(0.95, it.placement.scale * 1.02));
+      applyToBatch(batch.items, (it) => ({
+        treeHeight: Math.max(2.8, it.placement.scale * 3.4),
+        canopyRadius: Math.max(0.75, it.placement.scale * 0.95),
+      }));
     }
     for (const batch of this.appleTreeBatches) {
-      applyToBatch(batch.items, (it) => Math.max(1.15, it.placement.scale * 1.15));
+      applyToBatch(batch.items, (it) => ({
+        treeHeight: Math.max(3.4, it.placement.scale * 4.1),
+        canopyRadius: Math.max(0.95, it.placement.scale * 1.2),
+      }));
     }
     for (const batch of this.willowTreeBatches) {
-      applyToBatch(batch.items, (it) => Math.max(1.2, it.placement.scale * 1.2));
+      applyToBatch(batch.items, (it) => ({
+        treeHeight: Math.max(3.8, it.placement.scale * 4.5),
+        canopyRadius: Math.max(1.05, it.placement.scale * 1.3),
+      }));
     }
     for (const batch of this.sakuraTreeBatches) {
-      applyToBatch(batch.items, (it) => Math.max(1.15, it.placement.scale * 1.15));
+      applyToBatch(batch.items, (it) => ({
+        treeHeight: Math.max(3.4, it.placement.scale * 4.1),
+        canopyRadius: Math.max(0.95, it.placement.scale * 1.2),
+      }));
     }
 
-    const loneRes = computeTreeAvoidanceTransform(
+    const loneRes = evalTreeAvoidance(
       HERO_LANDMARKS.loneTree.x,
+      groundHeightAt(HERO_LANDMARKS.loneTree.x, HERO_LANDMARKS.loneTree.z),
       HERO_LANDMARKS.loneTree.z,
-      1.45,
-      footprints,
-      avoidOpts,
+      6.2,
+      1.85,
     );
     this.loneTreeAvoid.targetOffsetX = loneRes.offsetX;
     this.loneTreeAvoid.targetOffsetZ = loneRes.offsetZ;
@@ -6243,6 +7870,7 @@ export class StorybookWorld {
     this.avoidedTreeCount = affectedCount;
     this.hiddenTreeCount = hiddenCount;
     this.treeAvoidanceAnimating = true;
+    this.treeAvoidanceSyncAccum = 0.032;
     this.refreshVisibleBirdPerches();
     this.rebuildAnimalObstacles();
   }
@@ -6366,7 +7994,7 @@ export class StorybookWorld {
 
     // 2. Desktop icon ground-projection avoidance circles so roaming animals naturally curve around icons
     if (this.desktopAvoidanceEnabled && this.worldObstacleFootprints.length > 0) {
-      const iconCircles = footprintsToAnimalObstacles(this.worldObstacleFootprints, 5.4);
+      const iconCircles = footprintsToAnimalObstacles(this.worldObstacleFootprints, 4.2);
       for (let i = 0; i < iconCircles.length; i++) {
         pushObs(iconCircles[i].x, iconCircles[i].z, iconCircles[i].radius);
       }
@@ -6461,7 +8089,7 @@ export class StorybookWorld {
   }
 
   private projectWorldToNdc(x: number, y: number, z: number): ProjectedNdcPoint {
-    this.projScratch.set(x, y, z).project(this.camera);
+    this.projScratch.set(x, y, z).project(this.getActiveProjectionCamera());
     const inFront =
       Number.isFinite(this.projScratch.x) &&
       Number.isFinite(this.projScratch.y) &&
@@ -6504,7 +8132,7 @@ export class StorybookWorld {
         const vis = evaluateScreenVisibilityAtNdc(
           proj.ndcX,
           proj.ndcY,
-          this.desktopObstacles,
+          this.desktopContentObstacles,
           true,
         );
         if (vis.visible && !vis.occluded && vis.visibilityScore >= 0.42) {
@@ -6557,7 +8185,7 @@ export class StorybookWorld {
           const vis = evaluateScreenVisibilityAtNdc(
             proj.ndcX,
             proj.ndcY,
-            this.desktopObstacles,
+            this.desktopContentObstacles,
             true,
           );
           return !vis.occluded;
@@ -6593,7 +8221,7 @@ export class StorybookWorld {
     const picked = pickBestVisibleWorldTarget(
       candidates,
       (pt) => this.projectWorldToNdc(pt.x, groundHeightAt(pt.x, pt.z) + 0.45, pt.z),
-      this.desktopObstacles,
+      this.desktopContentObstacles,
       true,
     );
     if (!picked || picked.evaluation.occluded || picked.evaluation.visibilityScore < 0.5) {
@@ -6605,7 +8233,7 @@ export class StorybookWorld {
   private guideAnimalsAwayFromDesktopObstacles(pondExtent: number): void {
     if (
       !this.desktopAvoidanceEnabled ||
-      this.desktopObstacles.length === 0 ||
+      this.desktopContentObstacles.length === 0 ||
       this.animalFollowTarget !== null
     ) {
       return;
@@ -6617,7 +8245,7 @@ export class StorybookWorld {
     const isPointBlockedByIcon = (x: number, y: number, z: number): boolean => {
       if (
         footprints.length > 0 &&
-        evaluateWorldPointIconClearance(x, z, footprints, 0.55).insideFootprint
+        evaluateWorldPointIconClearance(x, z, footprints, 0.45).insideFootprint
       ) {
         return true;
       }
@@ -6626,7 +8254,7 @@ export class StorybookWorld {
       const vis = evaluateScreenVisibilityAtNdc(
         proj.ndcX,
         proj.ndcY,
-        this.desktopObstacles,
+        this.desktopContentObstacles,
         true,
       );
       return vis.occluded;
@@ -6771,7 +8399,7 @@ export class StorybookWorld {
           const picked = pickBestVisibleWorldTarget(
             this.visibleOwlPerches,
             (p) => this.projectWorldToNdc(p.x, p.y, p.z),
-            this.desktopObstacles,
+            this.desktopContentObstacles,
             true,
           );
           if (picked && !picked.evaluation.occluded) {
@@ -6823,10 +8451,9 @@ export class StorybookWorld {
     if (this.disposed) return;
     const width = Math.max(this.container.clientWidth, 320);
     const height = Math.max(this.container.clientHeight, 320);
-    this.camera.aspect = width / height;
-    this.camera.updateProjectionMatrix();
+    this.updateCameraProjectionAndOffset();
     this.renderer.setSize(width, height);
-    if (this.desktopAvoidanceEnabled && this.desktopObstacles.length > 0) {
+    if (this.desktopAvoidanceEnabled && this.globalContentObstacles.length > 0) {
       this.recomputeWorldFootprintsAndTreeAvoidance(true);
     }
   }
@@ -6843,7 +8470,7 @@ export class StorybookWorld {
         this.worldDay = this.worldDay % MAX_TIMELINE_DAYS;
       }
       this.updateEcologyVisuals(false);
-    } else if (this.worldAreaScale > 1.05 && this.seasonalFlowerBatches.length > 0) {
+    } else if (this.seasonalFlowerBatches.length > 0) {
       const cdx = this.camera.position.x - this.lastFlowerCullCamX;
       const cdz = this.camera.position.z - this.lastFlowerCullCamZ;
       if (Number.isNaN(cdx) || cdx * cdx + cdz * cdz > 196) {
@@ -6859,30 +8486,32 @@ export class StorybookWorld {
       }
     }
 
-    // Apply aerodynamic wind & buoyant flutter forces to every physical leaf & dandelion tuft
-    for (const p of this.props) {
-      const wf = computeWindForce(
-        { x: p.body.position.x, y: p.body.position.y, z: p.body.position.z },
-        this.windStrength,
-        this.elapsed,
-        this.gusts,
-        this.windDirectionDeg,
-      );
-      const isDandelion = p.kind === 'dandelion';
-      const windFactor = isDandelion ? 0.55 : 0.48;
-      // Gentle buoyant updraft + organic flutter so leaves & dandelion tufts glide gracefully
-      const buoyancy = isDandelion ? p.body.mass * 7.2 : p.body.mass * 4.8;
-      const flutter = Math.sin(this.elapsed * 3.8 + p.id * 1.7) * 0.35;
-      _cannonForce.set(
-        (wf.x + flutter) * windFactor,
-        buoyancy + wf.y * windFactor,
-        (wf.z + Math.cos(this.elapsed * 3.1 + p.id) * 0.25) * windFactor,
-      );
-      p.body.applyForce(_cannonForce);
-    }
+    // Apply aerodynamic wind & step Cannon-es physics only on the authoritative/standalone display
+    if (!this.isFollowerViewport) {
+      for (const p of this.props) {
+        const wf = computeWindForce(
+          { x: p.body.position.x, y: p.body.position.y, z: p.body.position.z },
+          this.windStrength,
+          this.elapsed,
+          this.gusts,
+          this.windDirectionDeg,
+        );
+        const isDandelion = p.kind === 'dandelion';
+        const windFactor = isDandelion ? 0.55 : 0.48;
+        // Gentle buoyant updraft + organic flutter so leaves & dandelion tufts glide gracefully
+        const buoyancy = isDandelion ? p.body.mass * 7.2 : p.body.mass * 4.8;
+        const flutter = Math.sin(this.elapsed * 3.8 + p.id * 1.7) * 0.35;
+        _cannonForce.set(
+          (wf.x + flutter) * windFactor,
+          buoyancy + wf.y * windFactor,
+          (wf.z + Math.cos(this.elapsed * 3.1 + p.id) * 0.25) * windFactor,
+        );
+        p.body.applyForce(_cannonForce);
+      }
 
-    // Step Cannon-es physics world cleanly
-    this.physicsWorld.step(1 / 60, safeDt, 3);
+      // Step Cannon-es physics world cleanly
+      this.physicsWorld.step(1 / 60, safeDt, 3);
+    }
 
     // Advance smoothly damped valley wind uniforms (strength, shortest-arc direction, phase, & strongest active gust)
     this.smoothWindStrength = THREE.MathUtils.damp(
@@ -7052,10 +8681,11 @@ export class StorybookWorld {
     const nextTreeRotZ = THREE.MathUtils.clamp(this.treeSwayZ.value, -0.38, 0.38);
     this.loneTree.swayPivot.rotation.set(nextTreeRotX, 0, nextTreeRotZ);
     this.syncAllTreePerches();
+    const shadowRotThreshold = this.powerConfig.shadowRotThreshold;
     if (
       Math.abs(nextTreeRotX - this.lastShadowTreeRotX) +
         Math.abs(nextTreeRotZ - this.lastShadowTreeRotZ) >
-      0.018
+      shadowRotThreshold
     ) {
       this.lastShadowTreeRotX = nextTreeRotX;
       this.lastShadowTreeRotZ = nextTreeRotZ;
@@ -7063,7 +8693,7 @@ export class StorybookWorld {
     }
     if (this.smoothWindStrength > 0.04 || bestGustStrength > 0.01) {
       this.shadowWindElapsed += safeDt;
-      if (this.shadowWindElapsed >= 0.12) {
+      if (this.shadowWindElapsed >= this.powerConfig.shadowWindInterval) {
         this.shadowWindElapsed = 0;
         this.shadowDirty = true;
       }
@@ -7081,15 +8711,17 @@ export class StorybookWorld {
     }
     const effectivePondExtent = this.pondUniforms ? this.pondUniforms.uWaterExtent.value : 1.0;
 
-    const animalSubsteps = this.isSoftwareGl
-      ? Math.max(1, Math.min(12, Math.round(safeEnvDt / 0.05)))
-      : 1;
-    const animalStepDt = this.isSoftwareGl
-      ? Math.min(safeEnvDt / animalSubsteps, 0.05)
-      : safeDt;
-    const animalActorDt = this.isSoftwareGl ? Math.min(safeEnvDt, 0.45) : safeDt;
+    const animalSubsteps =
+      this.isSoftwareGl || safeEnvDt > 0.055
+        ? Math.max(1, Math.min(this.isSoftwareGl ? 12 : 4, Math.ceil(safeEnvDt / 0.045)))
+        : 1;
+    const animalStepDt =
+      animalSubsteps > 1
+        ? Math.min(safeEnvDt / animalSubsteps, 0.05)
+        : safeDt;
+    const animalActorDt = Math.min(safeEnvDt, 0.45);
 
-    // 1. Little Fox (crepuscular/nocturnal: active at night & morning/afternoon, midday curled-tail nap at its hillside earth den)
+    // 1. Little Fox (crepuscular/nocturnal: active by night & morning/afternoon, midday curled-tail nap at den)
     for (let sub = 0; sub < animalSubsteps; sub++) {
       this.foxState = stepFoxBehavior(this.foxState, animalStepDt, {
         weather: this.weather,
@@ -7400,20 +9032,23 @@ export class StorybookWorld {
       }
     }
 
-    this.controls.update();
+    if (!this.isWallpaperMode || this.cameraTransitionActive || this.pressedNavKeys.size > 0 || this.animalFollowTarget !== null) {
+      this.controls.update();
+    }
+    this.syncFullSpanCamera();
 
     // Reproject desktop obstacle footprints whenever the top-down camera angle or zoom shifts
-    if (this.desktopAvoidanceEnabled && this.desktopObstacles.length > 0) {
+    if (this.desktopAvoidanceEnabled && this.globalContentObstacles.length > 0) {
       this.recomputeWorldFootprintsAndTreeAvoidance(false);
     }
 
     // Smoothly animate woodland trees & lone tree yielding around / regrowing from desktop icons
     this.stepTreeAvoidanceAnimation(safeDt);
 
-    // Periodically nudge active animals out from beneath desktop icons/widgets into clear view
-    if (this.desktopAvoidanceEnabled && this.desktopObstacles.length > 0) {
+    // Periodically nudge active animals out from beneath desktop icons/widgets (authoritative display only)
+    if (!this.isFollowerViewport && this.desktopAvoidanceEnabled && this.desktopObstacles.length > 0) {
       this.animalAvoidanceTimer += safeDt;
-      if (this.animalAvoidanceTimer >= 0.65) {
+      if (this.animalAvoidanceTimer >= 0.85) {
         this.animalAvoidanceTimer = 0;
         this.guideAnimalsAwayFromDesktopObstacles(effectivePondExtent);
       }
@@ -7421,26 +9056,35 @@ export class StorybookWorld {
       this.animalAvoidanceTimer = 0;
     }
 
-    // Keep mouse-panned camera & orbit focus cleanly inside world bounds and hugging local terrain height
-    if (!this.animalFollowTarget && !this.cameraTransitionActive) {
-      const exploreMargin = Math.round(34 + (this.areaBudget.linearScale - 1.0) * 26);
-      const clamped = clampCameraExplorePose(
-        this.controls.target.x,
-        this.controls.target.y,
-        this.controls.target.z,
-        this.camera.position.x,
-        this.camera.position.y,
-        this.camera.position.z,
-        WORLD_BOUNDS,
-        groundHeightAt,
-        exploreMargin,
-      );
-      this.controls.target.set(clamped.targetX, clamped.targetY, clamped.targetZ);
-      this.camera.position.set(clamped.camX, clamped.camY, clamped.camZ);
+    // Keep mouse-panned camera & orbit focus cleanly inside world bounds and hugging local terrain height.
+    // Skip in locked macOS wallpaper mode (when not WASD-panning) so multi-display cameras never drift
+    // or tilt independently out of alignment across screens.
+    if (!this.animalFollowTarget && !this.cameraTransitionActive && !(this.viewportSlice !== null && this.pressedNavKeys.size === 0)) {
+      if (this.topDownZoom > 1.65 && this.pressedNavKeys.size === 0) {
+        const minCamY = groundHeightAt(this.camera.position.x, this.camera.position.z) + 2.2;
+        if (this.camera.position.y < minCamY) {
+          this.camera.position.y = minCamY;
+        }
+      } else {
+        const exploreMargin = Math.round(34 + (this.areaBudget.linearScale - 1.0) * 26);
+        const clamped = clampCameraExplorePose(
+          this.controls.target.x,
+          this.controls.target.y,
+          this.controls.target.z,
+          this.camera.position.x,
+          this.camera.position.y,
+          this.camera.position.z,
+          WORLD_BOUNDS,
+          groundHeightAt,
+          exploreMargin,
+        );
+        this.controls.target.set(clamped.targetX, clamped.targetY, clamped.targetZ);
+        this.camera.position.set(clamped.camX, clamped.camY, clamped.camZ);
+      }
     }
 
-    // Recenter directional shadow frustum when exploring distant regions of expanded worlds (0 extra GPU memory)
-    if (this.worldAreaScale > 1.05 && this.sunLight.castShadow) {
+    // Recenter directional shadow frustum when exploring distant regions of the 4x-enlarged forest (0 extra GPU memory)
+    if (this.sunLight.castShadow) {
       const sdx = this.controls.target.x - this.lastShadowFocusX;
       const sdz = this.controls.target.z - this.lastShadowFocusZ;
       if (sdx * sdx + sdz * sdz > 324) {
@@ -7465,16 +9109,58 @@ export class StorybookWorld {
       }
     }
 
+    if (this.skyDomeMesh) {
+      this.skyDomeMesh.position.set(
+        this.camera.position.x,
+        this.camera.position.y,
+        this.camera.position.z,
+      );
+    }
+    if (this.starField) {
+      this.starField.position.set(this.camera.position.x, 0, this.camera.position.z);
+    }
     if (this.moonDiscMesh && this.moonDiscMesh.visible) {
+      const moonDist = this.areaBudget.moonDistance;
+      const sunDir = this.horizonAtmoUniforms.uSunDir.value;
+      this.moonDiscMesh.position.set(
+        this.camera.position.x + sunDir.x * moonDist,
+        sunDir.y * moonDist,
+        this.camera.position.z + sunDir.z * moonDist,
+      );
       this.moonDiscMesh.lookAt(this.camera.position);
+    }
+    this.syncDynamicHorizonFog(false);
+
+    // Drift procedural watercolor sky veil & volumetric 3D storybook clouds (paced by active power profile)
+    if (this.cloudBatches.length > 0 || this.skyUniforms) {
+      this.cloudUpdateAccum += safeDt;
+      if (this.cloudUpdateAccum >= this.powerConfig.cloudUpdateInterval) {
+        this.cloudUpdateAccum = 0;
+        this.updateStorybookClouds(this.elapsed);
+      }
     }
 
     // Keep continuous weather- & scene-synced background white noise updated smoothly
     this.audio.updateScene(safeDt, this.buildSoundscapeState(bestGustStrength));
 
-    // Throttled HUD update (<= 5Hz)
+    // Broadcast authoritative ecosystem state from primary display to all follower displays
+    if (
+      this.viewportSlice &&
+      this.viewportSlice.screenCount > 1 &&
+      this.viewportSlice.isPrimary &&
+      this.onEcosystemSyncEmit
+    ) {
+      this.ecosystemSyncAccum += safeDt;
+      if (this.ecosystemSyncAccum >= this.powerConfig.ecosystemSyncInterval) {
+        this.ecosystemSyncAccum = 0;
+        this.onEcosystemSyncEmit(this.exportEcosystemSyncSnapshot());
+      }
+    }
+
+    // Throttled HUD update (<= 4Hz in interactive mode, 0.5Hz in headless wallpaper mode)
     this.hudEmitTimer += safeDt;
-    if (this.hudEmitTimer >= 0.25) {
+    const hudInterval = this.isWallpaperMode ? 2.0 : 0.25;
+    if (this.hudEmitTimer >= hudInterval) {
       this.hudEmitTimer = 0;
       this.emitHud();
     }
@@ -7550,12 +9236,74 @@ export class StorybookWorld {
     this.frameId = window.setTimeout(poll, 5);
   }
 
+  public setPowerProfile(profile: PowerProfile): void {
+    const nextConfig = computePowerProfileConfig(profile, {
+      isWallpaperMode: this.isWallpaperMode,
+      isSoftwareGl: this.isSoftwareGl,
+    });
+    const prevShadows = this.renderer.shadowMap.enabled;
+    this.powerConfig = nextConfig;
+
+    const targetRatio = Math.min(window.devicePixelRatio || 1, nextConfig.maxPixelRatio);
+    if (Math.abs(this.renderer.getPixelRatio() - targetRatio) > 0.01) {
+      this.renderer.setPixelRatio(targetRatio);
+      const width = Math.max(this.container.clientWidth, 320);
+      const height = Math.max(this.container.clientHeight, 320);
+      this.renderer.setSize(width, height, false);
+    }
+
+    const nextShadows = nextConfig.shadowsEnabled || this.forceShadowsFlag;
+    if (prevShadows !== nextShadows) {
+      this.renderer.shadowMap.enabled = nextShadows;
+      this.sunLight.castShadow = nextShadows;
+      if (nextShadows) {
+        this.shadowDirty = true;
+        this.shadowCooldown = 0;
+        this.renderer.shadowMap.needsUpdate = true;
+      } else {
+        // Trigger one empty shadow render pass so disabled shadow maps clear cleanly
+        this.renderer.shadowMap.needsUpdate = true;
+      }
+      this.scene.traverse((obj) => {
+        const mesh = obj as THREE.Mesh;
+        if (!mesh.material) return;
+        if (Array.isArray(mesh.material)) {
+          for (const m of mesh.material) m.needsUpdate = true;
+        } else {
+          mesh.material.needsUpdate = true;
+        }
+      });
+    }
+  }
+
+  public setRenderPaused(paused: boolean): void {
+    const next = Boolean(paused);
+    if (this.renderPaused === next) return;
+    this.renderPaused = next;
+    if (next) {
+      window.cancelAnimationFrame(this.frameId);
+      if (this.tickTimeoutId !== null) {
+        window.clearTimeout(this.tickTimeoutId);
+        this.tickTimeoutId = null;
+      }
+      this.audio.setEnabled(false);
+    } else if (!this.disposed) {
+      this.lastFrameMs = performance.now();
+      this.frameId = window.requestAnimationFrame(this.tick);
+    }
+  }
+
   private readonly tick = (): void => {
-    if (this.disposed) return;
+    if (this.disposed || this.renderPaused) return;
 
     if (document.hidden) {
       this.lastFrameMs = performance.now();
-      this.frameId = window.requestAnimationFrame(this.tick);
+      this.tickTimeoutId = window.setTimeout(() => {
+        this.tickTimeoutId = null;
+        if (!this.disposed && !this.renderPaused) {
+          this.frameId = window.requestAnimationFrame(this.tick);
+        }
+      }, 250);
       return;
     }
 
@@ -7572,7 +9320,7 @@ export class StorybookWorld {
       if (this.shadowDirty && this.shadowCooldown <= 0) {
         this.renderer.shadowMap.needsUpdate = true;
         this.shadowDirty = false;
-        this.shadowCooldown = 0.065;
+        this.shadowCooldown = this.powerConfig.shadowCooldown;
       }
     }
 
@@ -7580,6 +9328,25 @@ export class StorybookWorld {
 
     if (this.isSoftwareGl) {
       this.afterDraw(this.tick);
+    } else if (this.powerConfig.steadyFrameMs > 0) {
+      // Adaptive power-efficient frame pacing driven by active PowerProfile.
+      // Using timer + rAF eliminates idle 60/120Hz VSync wakeups while staying tear-free.
+      const targetMs =
+        this.cameraTransitionActive || this.treeAvoidanceAnimating
+          ? this.powerConfig.transitionFrameMs
+          : this.powerConfig.steadyFrameMs;
+      const elapsedMs = performance.now() - now;
+      const waitMs = Math.max(0, targetMs - elapsedMs - 2);
+      if (waitMs >= 4) {
+        this.tickTimeoutId = window.setTimeout(() => {
+          this.tickTimeoutId = null;
+          if (!this.disposed && !this.renderPaused) {
+            this.frameId = window.requestAnimationFrame(this.tick);
+          }
+        }, waitMs);
+      } else {
+        this.frameId = window.requestAnimationFrame(this.tick);
+      }
     } else {
       this.frameId = window.requestAnimationFrame(this.tick);
     }
@@ -7589,6 +9356,10 @@ export class StorybookWorld {
     this.disposed = true;
     window.cancelAnimationFrame(this.frameId);
     window.clearTimeout(this.frameId);
+    if (this.tickTimeoutId !== null) {
+      window.clearTimeout(this.tickTimeoutId);
+      this.tickTimeoutId = null;
+    }
 
     window.removeEventListener('resize', this.boundResize);
     window.removeEventListener('keydown', this.boundKeyDown);
@@ -7653,6 +9424,9 @@ export class StorybookWorld {
 
     // Release large typed arrays, batch arrays, and Cannon-es physics bodies so repeated area/terrain rebuilds never leak RAM
     this.terrainVertexWeights = null;
+    this.horizonSkirtWeights = null;
+    this.distantForestBatches.length = 0;
+    this.skyDomeMesh = null;
     this.evergreenBushBatches.length = 0;
     this.deciduousWoodlandBatches.length = 0;
     this.cypressBatches.length = 0;

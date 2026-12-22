@@ -1281,7 +1281,7 @@ export function generateForestEcologySpecs(
       maturityDays = 2900 + (i % 3) * 550;
       const startT = 0.36 + ((i * 7) % 5) * 0.065;
       birthDay = INITIAL_WORLD_DAY - maturityDays * startT;
-      lifespanDays = 18500 + i * 1100;
+      lifespanDays = 18500 + (i % 12) * 1100;
       maxGrowthScale = 1.32 + (i % 3) * 0.08;
     }
 

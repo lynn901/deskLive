@@ -5,6 +5,155 @@ import type { SeasonalFlowerSpecies } from './terrainMath';
 
 export const INK_COLOR = 0x1e2c22;
 
+export interface HorizonAtmosphereUniforms {
+  uHorizonColor: { value: THREE.Color };
+  uMidSkyColor: { value: THREE.Color };
+  uTopColor: { value: THREE.Color };
+  uWarmGlowColor: { value: THREE.Color };
+  uWarmGlowStrength: { value: number };
+  uSunDir: { value: THREE.Vector3 };
+  uIsNight: { value: number };
+  uFogRange: { value: THREE.Vector2 };
+  uValleyMistBaseY: { value: number };
+  uValleyMistStrength: { value: number };
+  uDistantForestDark: { value: THREE.Color };
+  uDistantForestLight: { value: THREE.Color };
+}
+
+export function createHorizonAtmosphereUniforms(): HorizonAtmosphereUniforms {
+  return {
+    uHorizonColor: { value: new THREE.Color('#E6F0E6') },
+    uMidSkyColor: { value: new THREE.Color('#9ECBE4') },
+    uTopColor: { value: new THREE.Color('#63A6D6') },
+    uWarmGlowColor: { value: new THREE.Color('#FFF4D4') },
+    uWarmGlowStrength: { value: 0.28 },
+    uSunDir: { value: new THREE.Vector3(-0.45, 0.74, 0.5).normalize() },
+    uIsNight: { value: 0.0 },
+    uFogRange: { value: new THREE.Vector2(56, 360) },
+    uValleyMistBaseY: { value: 4.5 },
+    uValleyMistStrength: { value: 0.34 },
+    uDistantForestDark: { value: new THREE.Color('#2E503C') },
+    uDistantForestLight: { value: new THREE.Color('#5A8254') },
+  };
+}
+
+/**
+ * Shared directional + elevation-aware atmospheric sky mist GLSL helpers used identically
+ * by the sky dome, moon backdrop, clouds, main terrain, main forest trees/outlines,
+ * 3D distant forest belt, and horizon skirt so every pixel dissolves 100% seamlessly
+ * into the exact sky dome color directly behind it along the same camera ray.
+ */
+export const HORIZON_SKY_MIST_GLSL = `
+vec3 computeHorizonSkyMist(
+  vec3 viewDir,
+  vec3 horizonColor,
+  vec3 warmGlowColor,
+  float warmGlowStrength,
+  vec3 sunDir,
+  float azimWeight
+) {
+  vec2 hView = viewDir.xz;
+  vec2 hSun = sunDir.xz;
+  float vLen = length(hView);
+  float sLen = length(hSun);
+  float azimDot = (vLen > 0.0001 && sLen > 0.0001)
+    ? max(dot(hView / vLen, hSun / sLen), 0.0)
+    : 0.0;
+  float sunAzimGlow = pow(azimDot, 2.4) * clamp(azimWeight, 0.0, 1.0);
+  float glowMix = clamp((0.16 + 0.84 * sunAzimGlow) * warmGlowStrength * 0.48, 0.0, 0.52);
+  return mix(horizonColor, warmGlowColor, glowMix);
+}
+
+vec3 computeAtmosphericSkyBase(
+  vec3 viewDir,
+  vec3 horizonColor,
+  vec3 midSkyColor,
+  vec3 topColor,
+  vec3 warmGlowColor,
+  float warmGlowStrength,
+  vec3 sunDir
+) {
+  float up = clamp(viewDir.y, 0.0, 1.0);
+  vec3 horizonMist = computeHorizonSkyMist(
+    viewDir,
+    horizonColor,
+    warmGlowColor,
+    warmGlowStrength,
+    sunDir,
+    1.0
+  );
+  // Smooth horizon mist cushion -> delicate storybook mid-sky -> zenith (rich depth even at 15deg pitch)
+  vec3 col = mix(horizonMist, midSkyColor, smoothstep(0.010, 0.24, up));
+  col = mix(col, topColor, smoothstep(0.18, 0.72, up));
+
+  // Upper low-elevation warm glow continuation above horizon mist cushion
+  float sunDot = max(dot(viewDir, sunDir), 0.0);
+  float upperWarmBand = smoothstep(0.0, 0.12, up) * (1.0 - smoothstep(0.08, 0.38, up));
+  float sunAzimuthGlow = pow(sunDot, 2.4);
+  col = mix(
+    col,
+    warmGlowColor,
+    clamp(upperWarmBand * (0.14 + 0.86 * sunAzimuthGlow) * warmGlowStrength * 0.44, 0.0, 0.48)
+  );
+  return col;
+}
+`;
+
+export const UNIFIED_ATMO_FOG_UNIFORM_DECLS = `
+uniform vec3 uAtmoHorizonColor;
+uniform vec3 uAtmoMidSkyColor;
+uniform vec3 uAtmoTopColor;
+uniform vec3 uAtmoWarmGlowColor;
+uniform float uAtmoWarmGlowStrength;
+uniform vec3 uAtmoSunDir;
+uniform float uAtmoIsNight;
+varying vec3 vAtmoWorldPos;
+${HORIZON_SKY_MIST_GLSL}
+`;
+
+export const UNIFIED_ATMO_FOG_FRAGMENT_CHUNK = `
+#ifdef USE_FOG
+  vec3 atmoDelta = vAtmoWorldPos - cameraPosition;
+  float atmoDist = length(atmoDelta);
+  vec3 atmoViewDir = atmoDist > 0.0001 ? (atmoDelta / atmoDist) : vec3(0.0, 0.0, -1.0);
+  vec3 atmoSunNorm = normalize(uAtmoSunDir);
+  float distFog = smoothstep(fogNear, fogFar, atmoDist);
+
+  vec3 atmoSkyLinear = computeAtmosphericSkyBase(
+    atmoViewDir,
+    uAtmoHorizonColor,
+    uAtmoMidSkyColor,
+    uAtmoTopColor,
+    uAtmoWarmGlowColor,
+    uAtmoWarmGlowStrength,
+    atmoSunNorm
+  );
+  vec3 atmoAerialLinear = mix(atmoSkyLinear, uAtmoMidSkyColor, uAtmoIsNight > 0.5 ? 0.30 : 0.22);
+  vec3 atmoAerialOut = linearToOutputTexel(vec4(atmoAerialLinear, 1.0)).rgb;
+  vec3 atmoSkyOut = linearToOutputTexel(vec4(atmoSkyLinear, 1.0)).rgb;
+
+  // Stage 1: Subtle mid-far aerial haze peaking gracefully before full sky dissolution
+  float aerialMask = smoothstep(fogNear * 0.68, fogFar * 0.84, atmoDist) * (1.0 - distFog) * (uAtmoIsNight > 0.5 ? 0.24 : 0.26);
+  gl_FragColor.rgb = mix(gl_FragColor.rgb, atmoAerialOut, clamp(aerialMask, 0.0, 0.32));
+
+  // Stage 2: Exact monotonic 100% sky-dome dissolution at fogFar (zero depth inversion, zero color step)
+  gl_FragColor.rgb = mix(gl_FragColor.rgb, atmoSkyOut, distFog);
+#endif
+`;
+
+function bindAtmoFogUniforms(
+  uniforms: Record<string, THREE.IUniform>,
+  atmo: HorizonAtmosphereUniforms,
+): void {
+  uniforms.uAtmoHorizonColor = atmo.uHorizonColor;
+  uniforms.uAtmoMidSkyColor = atmo.uMidSkyColor;
+  uniforms.uAtmoTopColor = atmo.uTopColor;
+  uniforms.uAtmoWarmGlowColor = atmo.uWarmGlowColor;
+  uniforms.uAtmoWarmGlowStrength = atmo.uWarmGlowStrength;
+  uniforms.uAtmoSunDir = atmo.uSunDir;
+  uniforms.uAtmoIsNight = atmo.uIsNight;
+}
+
 export interface ForestWindUniforms {
   uWindTime: { value: number };
   uWindPhase: { value: number };
@@ -13,6 +162,7 @@ export interface ForestWindUniforms {
   uGustOrigin: { value: THREE.Vector4 }; // (x, z, radius, strength)
   uGustDir: { value: THREE.Vector2 };
   uSnowAmount: { value: number }; // [0..1] accumulated snow depth on trees & grass
+  atmo?: HorizonAtmosphereUniforms;
 }
 
 export interface WindSwayConfig {
@@ -202,6 +352,7 @@ export function applySnowCoverToMaterial<T extends THREE.Material>(
   mat: T,
   snowUniform: { value: number },
   config: SnowSurfaceConfig = {},
+  atmoUniforms?: HorizonAtmosphereUniforms,
 ): T {
   const slopeMin = config.slopeMin ?? 0.24;
   const slopeMax = config.slopeMax ?? 0.82;
@@ -213,6 +364,9 @@ export function applySnowCoverToMaterial<T extends THREE.Material>(
     shader.uniforms.uSnowSlopeMin = { value: slopeMin };
     shader.uniforms.uSnowSlopeMax = { value: slopeMax };
     shader.uniforms.uSnowMaxBlend = { value: maxBlend };
+    if (atmoUniforms) {
+      bindAtmoFogUniforms(shader.uniforms, atmoUniforms);
+    }
 
     const attrDecl = useSuppress ? `attribute float aSnowSuppress;\n` : '';
     const snowVertChunk = `
@@ -227,19 +381,26 @@ export function applySnowCoverToMaterial<T extends THREE.Material>(
 vSnowUp = snowWN.y;
 vSnowWorldPos = snowWP;
 vSnowSuppress = ${useSuppress ? 'aSnowSuppress' : '0.0'};
+${atmoUniforms ? 'vAtmoWorldPos = snowWP;' : ''}
 `;
 
     shader.vertexShader =
       attrDecl +
       `varying float vSnowUp;\nvarying vec3 vSnowWorldPos;\nvarying float vSnowSuppress;\n` +
+      (atmoUniforms ? `varying vec3 vAtmoWorldPos;\n` : '') +
       shader.vertexShader.replace('#include <project_vertex>', snowVertChunk);
 
-    shader.fragmentShader =
+    let fs =
       SNOW_FRAG_UNIFORM_DECLS +
+      (atmoUniforms ? UNIFIED_ATMO_FOG_UNIFORM_DECLS : '') +
       shader.fragmentShader.replace('#include <color_fragment>', SNOW_COLOR_FRAGMENT_CHUNK);
+    if (atmoUniforms) {
+      fs = fs.replace('#include <fog_fragment>', UNIFIED_ATMO_FOG_FRAGMENT_CHUNK);
+    }
+    shader.fragmentShader = fs;
   };
   mat.customProgramCacheKey = () =>
-    `static_snow_${mat.type}_${useSuppress ? 'sup' : 'plain'}`;
+    `static_snow_${mat.type}_${useSuppress ? 'sup' : 'plain'}_${atmoUniforms ? 'atmo' : 'std'}`;
   return mat;
 }
 
@@ -257,6 +418,7 @@ export function applyForestWindToMaterial<T extends THREE.Material>(
   const slopeMin = snowConfig.slopeMin ?? 0.12;
   const slopeMax = snowConfig.slopeMax ?? 0.66;
   const maxBlend = snowConfig.maxBlend ?? 0.92;
+  const atmo = windUniforms.atmo;
 
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uWindTime = windUniforms.uWindTime;
@@ -272,6 +434,9 @@ export function applyForestWindToMaterial<T extends THREE.Material>(
     shader.uniforms.uSnowSlopeMin = { value: slopeMin };
     shader.uniforms.uSnowSlopeMax = { value: slopeMax };
     shader.uniforms.uSnowMaxBlend = { value: maxBlend };
+    if (atmo) {
+      bindAtmoFogUniforms(shader.uniforms, atmo);
+    }
 
     const windAndSnowChunk =
       WIND_PROJECT_VERTEX_CHUNK +
@@ -284,18 +449,25 @@ export function applyForestWindToMaterial<T extends THREE.Material>(
 vSnowUp = snowWN.y;
 vSnowWorldPos = windWorldPos.xyz;
 vSnowSuppress = 0.0;
+${atmo ? 'vAtmoWorldPos = windWorldPos.xyz;' : ''}
 `;
 
     shader.vertexShader =
       `varying float vSnowUp;\nvarying vec3 vSnowWorldPos;\nvarying float vSnowSuppress;\n` +
+      (atmo ? `varying vec3 vAtmoWorldPos;\n` : '') +
       WIND_SWAY_UNIFORM_DECLS +
       shader.vertexShader.replace('#include <project_vertex>', windAndSnowChunk);
 
-    shader.fragmentShader =
+    let fs =
       SNOW_FRAG_UNIFORM_DECLS +
+      (atmo ? UNIFIED_ATMO_FOG_UNIFORM_DECLS : '') +
       shader.fragmentShader.replace('#include <color_fragment>', SNOW_COLOR_FRAGMENT_CHUNK);
+    if (atmo) {
+      fs = fs.replace('#include <fog_fragment>', UNIFIED_ATMO_FOG_FRAGMENT_CHUNK);
+    }
+    shader.fragmentShader = fs;
   };
-  mat.customProgramCacheKey = () => `forest_wind_snow_${mat.type}`;
+  mat.customProgramCacheKey = () => `forest_wind_snow_${mat.type}_${atmo ? 'atmo' : 'std'}`;
   return mat;
 }
 
@@ -348,16 +520,31 @@ export function createInkOutlineMaterial(
     side: THREE.BackSide,
     fog: true,
   });
+  const atmo = wind?.uniforms.atmo;
 
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uOutlineThickness = { value: thickness };
+    if (atmo) {
+      shader.uniforms.uAtmoFogRange = atmo.uFogRange;
+      bindAtmoFogUniforms(shader.uniforms, atmo);
+    }
+    const outlineBeginChunk = atmo
+      ? `#include <begin_vertex>
+         #ifdef USE_INSTANCING
+           vec3 outlineWorldRef = ( modelMatrix * instanceMatrix * vec4( transformed, 1.0 ) ).xyz;
+         #else
+           vec3 outlineWorldRef = ( modelMatrix * vec4( transformed, 1.0 ) ).xyz;
+         #endif
+         float outlineCamDist = length( outlineWorldRef - cameraPosition );
+         float outlineFadeScale = 1.0 - 0.58 * smoothstep( uAtmoFogRange.x * 0.42, uAtmoFogRange.y * 0.85, outlineCamDist );
+         transformed += normalize(objectNormal) * (uOutlineThickness * outlineFadeScale);`
+      : `#include <begin_vertex>
+         transformed += normalize(objectNormal) * uOutlineThickness;`;
+
     let vs =
       `uniform float uOutlineThickness;\n` +
-      shader.vertexShader.replace(
-        '#include <begin_vertex>',
-        `#include <begin_vertex>
-         transformed += normalize(objectNormal) * uOutlineThickness;`,
-      );
+      (atmo ? `uniform vec2 uAtmoFogRange;\nvarying vec3 vAtmoWorldPos;\n` : '') +
+      shader.vertexShader.replace('#include <begin_vertex>', outlineBeginChunk);
     if (wind) {
       shader.uniforms.uWindTime = wind.uniforms.uWindTime;
       shader.uniforms.uWindPhase = wind.uniforms.uWindPhase;
@@ -368,12 +555,32 @@ export function createInkOutlineMaterial(
       shader.uniforms.uWindHeightRef = { value: wind.config.heightRef };
       shader.uniforms.uWindFlex = { value: wind.config.flex };
       shader.uniforms.uWindBaseOffset = { value: wind.config.baseOffset ?? 0 };
-      vs = WIND_SWAY_UNIFORM_DECLS + vs.replace('#include <project_vertex>', WIND_PROJECT_VERTEX_CHUNK);
+      vs =
+        WIND_SWAY_UNIFORM_DECLS +
+        vs.replace(
+          '#include <project_vertex>',
+          WIND_PROJECT_VERTEX_CHUNK + (atmo ? `\nvAtmoWorldPos = windWorldPos.xyz;` : ''),
+        );
+    } else if (atmo) {
+      vs = vs.replace(
+        '#include <project_vertex>',
+        `#include <project_vertex>
+         #ifdef USE_INSTANCING
+           vAtmoWorldPos = ( modelMatrix * instanceMatrix * vec4( transformed, 1.0 ) ).xyz;
+         #else
+           vAtmoWorldPos = ( modelMatrix * vec4( transformed, 1.0 ) ).xyz;
+         #endif`,
+      );
     }
     shader.vertexShader = vs;
+    if (atmo) {
+      shader.fragmentShader =
+        UNIFIED_ATMO_FOG_UNIFORM_DECLS +
+        shader.fragmentShader.replace('#include <fog_fragment>', UNIFIED_ATMO_FOG_FRAGMENT_CHUNK);
+    }
   };
   mat.customProgramCacheKey = () =>
-    `ink_outline_${thickness.toFixed(4)}_${color}_${wind ? 'wind' : 'static'}`;
+    `ink_outline_${thickness.toFixed(4)}_${color}_${wind ? 'wind' : 'static'}_${atmo ? 'atmo' : 'std'}`;
   return mat;
 }
 
@@ -453,6 +660,7 @@ export function createLeafClusterCrownMaterial(
            gl_Position = projectionMatrix * mvPosition;
          }`;
 
+  const atmo = windUniforms.atmo;
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uLeafDensity = handle.uLeafDensity;
     shader.uniforms.uTime = handle.uTime;
@@ -469,6 +677,9 @@ export function createLeafClusterCrownMaterial(
     shader.uniforms.uSnowSlopeMin = { value: 0.06 };
     shader.uniforms.uSnowSlopeMax = { value: 0.62 };
     shader.uniforms.uSnowMaxBlend = { value: 0.92 };
+    if (atmo) {
+      bindAtmoFogUniforms(shader.uniforms, atmo);
+    }
 
     const leafSnowVertTail = `
 #ifdef USE_INSTANCING
@@ -479,6 +690,7 @@ export function createLeafClusterCrownMaterial(
 vSnowUp = snowWN.y;
 vSnowWorldPos = windWorldPos.xyz;
 vSnowSuppress = 0.0;
+${atmo ? 'vAtmoWorldPos = windWorldPos.xyz;' : ''}
 `;
 
     shader.vertexShader =
@@ -490,15 +702,17 @@ vSnowSuppress = 0.0;
         : `uniform float uLeafDensity;\n`) +
       `varying float vClusterTint;\n` +
       `varying float vSnowUp;\nvarying vec3 vSnowWorldPos;\nvarying float vSnowSuppress;\n` +
+      (atmo ? `varying vec3 vAtmoWorldPos;\n` : '') +
       WIND_SWAY_UNIFORM_DECLS +
       shader.vertexShader.replace(
         '#include <project_vertex>',
         `vClusterTint = aClusterMeta.z;\n${leafProjectChunk}\n${leafSnowVertTail}`,
       );
 
-    shader.fragmentShader =
+    let fs =
       `varying float vClusterTint;\n` +
       SNOW_FRAG_UNIFORM_DECLS +
+      (atmo ? UNIFIED_ATMO_FOG_UNIFORM_DECLS : '') +
       shader.fragmentShader.replace(
         '#include <color_fragment>',
         `#include <color_fragment>
@@ -515,9 +729,13 @@ vSnowSuppress = 0.0;
            diffuseColor.rgb = mix(diffuseColor.rgb, snowColor, snowMask * uSnowMaxBlend);
          }`,
       );
+    if (atmo) {
+      fs = fs.replace('#include <fog_fragment>', UNIFIED_ATMO_FOG_FRAGMENT_CHUNK);
+    }
+    shader.fragmentShader = fs;
   };
   mat.customProgramCacheKey = () =>
-    `leaf_cluster_crown_snow_${isInstanced ? 'inst' : 'single'}_${bendFlex > 0.001 ? 'wind' : 'pivot'}`;
+    `leaf_cluster_crown_snow_${isInstanced ? 'inst' : 'single'}_${bendFlex > 0.001 ? 'wind' : 'pivot'}_${atmo ? 'atmo' : 'std'}`;
 
   // Matching alpha-tested shadow depth material (expands leaf cards perpendicular to sun rays,
   // thins naturally in autumn, vanishes in bare winter, and sways 1:1 with wind!)
@@ -586,6 +804,7 @@ transformed = aPivot + organOffset + normalize(objectNormal) * (uOutlineThicknes
 
 const APPLE_ORGAN_PROJECT_VERTEX = `
 vec4 mvPosition = vec4( 0.0, 0.0, 0.0, 1.0 );
+vec3 organAtmoWorldPos = vec3( 0.0 );
 if (finalOrganScale <= 0.004) {
   gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
 } else {
@@ -603,6 +822,7 @@ if (finalOrganScale <= 0.004) {
     float windScaleY = length( modelMatrix[1].xyz );
   #endif
   windWorldPos.xyz += computeStorybookWindOffset( windWorldBase, windOrigWorld, aPivot.y, windScaleY );
+  organAtmoWorldPos = windWorldPos.xyz;
   mvPosition = viewMatrix * windWorldPos;
   gl_Position = projectionMatrix * mvPosition;
 }
@@ -670,6 +890,7 @@ export function createAppleOrganMaterial(
   });
   const baseOffset = windConfig.baseOffset ?? 0;
   const isPendulous = options?.pendulous === true;
+  const atmo = windUniforms.atmo;
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uWindTime = windUniforms.uWindTime;
     shader.uniforms.uWindPhase = windUniforms.uWindPhase;
@@ -680,21 +901,33 @@ export function createAppleOrganMaterial(
     shader.uniforms.uWindHeightRef = { value: windConfig.heightRef };
     shader.uniforms.uWindFlex = { value: windConfig.flex };
     shader.uniforms.uWindBaseOffset = { value: baseOffset };
+    if (atmo) {
+      bindAtmoFogUniforms(shader.uniforms, atmo);
+    }
 
     shader.vertexShader =
       `attribute vec3 aPivot;\n` +
       `attribute vec2 aOrganMeta;\n` +
       `attribute vec2 aOrganState;\n` +
+      (atmo ? `varying vec3 vAtmoWorldPos;\n` : '') +
       WIND_SWAY_UNIFORM_DECLS +
       shader.vertexShader
         .replace(
           '#include <begin_vertex>',
           isPendulous ? WILLOW_CURTAIN_BEGIN_VERTEX : APPLE_ORGAN_BEGIN_VERTEX,
         )
-        .replace('#include <project_vertex>', APPLE_ORGAN_PROJECT_VERTEX);
+        .replace(
+          '#include <project_vertex>',
+          APPLE_ORGAN_PROJECT_VERTEX + (atmo ? `\nvAtmoWorldPos = organAtmoWorldPos;` : ''),
+        );
+    if (atmo) {
+      shader.fragmentShader =
+        UNIFIED_ATMO_FOG_UNIFORM_DECLS +
+        shader.fragmentShader.replace('#include <fog_fragment>', UNIFIED_ATMO_FOG_FRAGMENT_CHUNK);
+    }
   };
   mat.customProgramCacheKey = () =>
-    `apple_organ_toon_${options?.side ?? THREE.FrontSide}_${isPendulous ? 'pend' : 'std'}`;
+    `apple_organ_toon_${options?.side ?? THREE.FrontSide}_${isPendulous ? 'pend' : 'std'}_${atmo ? 'atmo' : 'std'}`;
   return mat;
 }
 
@@ -718,6 +951,7 @@ export function createAppleOrganOutlineMaterial(
   });
   const baseOffset = windConfig.baseOffset ?? 0;
   const isPendulous = options?.pendulous === true;
+  const atmo = windUniforms.atmo;
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uOutlineThickness = { value: thickness };
     shader.uniforms.uWindTime = windUniforms.uWindTime;
@@ -729,22 +963,34 @@ export function createAppleOrganOutlineMaterial(
     shader.uniforms.uWindHeightRef = { value: windConfig.heightRef };
     shader.uniforms.uWindFlex = { value: windConfig.flex };
     shader.uniforms.uWindBaseOffset = { value: baseOffset };
+    if (atmo) {
+      bindAtmoFogUniforms(shader.uniforms, atmo);
+    }
 
     shader.vertexShader =
       `uniform float uOutlineThickness;\n` +
       `attribute vec3 aPivot;\n` +
       `attribute vec2 aOrganMeta;\n` +
       `attribute vec2 aOrganState;\n` +
+      (atmo ? `varying vec3 vAtmoWorldPos;\n` : '') +
       WIND_SWAY_UNIFORM_DECLS +
       shader.vertexShader
         .replace(
           '#include <begin_vertex>',
           isPendulous ? WILLOW_CURTAIN_OUTLINE_BEGIN_VERTEX : APPLE_ORGAN_OUTLINE_BEGIN_VERTEX,
         )
-        .replace('#include <project_vertex>', APPLE_ORGAN_PROJECT_VERTEX);
+        .replace(
+          '#include <project_vertex>',
+          APPLE_ORGAN_PROJECT_VERTEX + (atmo ? `\nvAtmoWorldPos = organAtmoWorldPos;` : ''),
+        );
+    if (atmo) {
+      shader.fragmentShader =
+        UNIFIED_ATMO_FOG_UNIFORM_DECLS +
+        shader.fragmentShader.replace('#include <fog_fragment>', UNIFIED_ATMO_FOG_FRAGMENT_CHUNK);
+    }
   };
   mat.customProgramCacheKey = () =>
-    `apple_organ_outline_${thickness.toFixed(4)}_${color}_${isPendulous ? 'pend' : 'std'}`;
+    `apple_organ_outline_${thickness.toFixed(4)}_${color}_${isPendulous ? 'pend' : 'std'}_${atmo ? 'atmo' : 'std'}`;
   return mat;
 }
 
@@ -3915,5 +4161,163 @@ export function createSeasonalFlowerClusterGeometry(
   }
 
   return mergeVertexColoredParts(parts);
+}
+
+export const CLOUD_VARIANT_COUNT = 3;
+
+/**
+ * Builds a fluffy, Ghibli/storybook-style cumulus cloud geometry by merging
+ * soft flattened spheres with smooth normals and an `aCloudHeight` attribute [0..1]
+ * used for warm lit tops and cool shaded cloud bellies.
+ */
+export function createStorybookCloudGeometry(variant = 0): THREE.BufferGeometry {
+  const v = ((variant % CLOUD_VARIANT_COUNT) + CLOUD_VARIANT_COUNT) % CLOUD_VARIANT_COUNT;
+
+  const lobeSpecs: Array<Array<{ x: number; y: number; z: number; rx: number; ry: number; rz: number }>> = [
+    // Variant 0: Classic balanced cumulus crown
+    [
+      { x: 0.0, y: 0.25, z: 0.0, rx: 1.55, ry: 0.82, rz: 1.18 },
+      { x: -1.15, y: 0.02, z: 0.14, rx: 1.12, ry: 0.58, rz: 0.96 },
+      { x: 1.12, y: 0.04, z: -0.1, rx: 1.08, ry: 0.60, rz: 0.94 },
+      { x: -0.46, y: 0.56, z: -0.12, rx: 0.92, ry: 0.68, rz: 0.82 },
+      { x: 0.52, y: 0.44, z: 0.22, rx: 0.84, ry: 0.58, rz: 0.78 },
+      { x: 0.0, y: -0.14, z: 0.0, rx: 1.88, ry: 0.34, rz: 1.24 },
+    ],
+    // Variant 1: Wide drifting storybook bank
+    [
+      { x: -0.25, y: 0.22, z: 0.04, rx: 1.72, ry: 0.72, rz: 1.08 },
+      { x: -1.55, y: -0.02, z: -0.08, rx: 1.02, ry: 0.48, rz: 0.84 },
+      { x: 1.18, y: 0.12, z: 0.16, rx: 1.32, ry: 0.62, rz: 0.96 },
+      { x: 2.02, y: -0.08, z: -0.06, rx: 0.86, ry: 0.42, rz: 0.72 },
+      { x: -0.78, y: 0.48, z: 0.12, rx: 0.88, ry: 0.56, rz: 0.78 },
+      { x: 0.58, y: 0.42, z: -0.14, rx: 0.96, ry: 0.58, rz: 0.80 },
+      { x: 0.12, y: -0.16, z: 0.0, rx: 2.25, ry: 0.30, rz: 1.16 },
+    ],
+    // Variant 2: Tall sunlit summer puff
+    [
+      { x: 0.0, y: 0.18, z: 0.0, rx: 1.32, ry: 0.72, rz: 1.20 },
+      { x: 0.06, y: 0.72, z: -0.08, rx: 0.96, ry: 0.82, rz: 0.92 },
+      { x: -0.92, y: 0.04, z: 0.24, rx: 0.95, ry: 0.55, rz: 0.88 },
+      { x: 0.88, y: 0.06, z: -0.18, rx: 0.92, ry: 0.56, rz: 0.86 },
+      { x: 0.48, y: 0.50, z: 0.26, rx: 0.70, ry: 0.54, rz: 0.68 },
+      { x: 0.0, y: -0.15, z: 0.02, rx: 1.56, ry: 0.32, rz: 1.18 },
+    ],
+  ];
+
+  const lobes = lobeSpecs[v];
+  const parts: THREE.BufferGeometry[] = [];
+  for (const lobe of lobes) {
+    const sph = new THREE.SphereGeometry(1, 10, 7);
+    sph.scale(lobe.rx, lobe.ry, lobe.rz);
+    sph.translate(lobe.x, lobe.y, lobe.z);
+    // Gently flatten the underside of each cloud puff for authentic cumulus bases
+    const pos = sph.attributes.position;
+    for (let i = 0; i < pos.count; i++) {
+      const py = pos.getY(i);
+      if (py < -0.22) {
+        pos.setY(i, -0.22 + (py + 0.22) * 0.28);
+      }
+    }
+    sph.computeVertexNormals();
+    parts.push(sph);
+  }
+
+  const merged = mergeSimpleGeometries(parts);
+  for (const part of parts) {
+    part.dispose();
+  }
+  merged.computeBoundingBox();
+  const bb = merged.boundingBox!;
+  const heightSpan = Math.max(0.01, bb.max.y - bb.min.y);
+  const posAttr = merged.attributes.position;
+  const heightAttr = new Float32Array(posAttr.count);
+  for (let i = 0; i < posAttr.count; i++) {
+    heightAttr[i] = Math.max(0, Math.min(1, (posAttr.getY(i) - bb.min.y) / heightSpan));
+  }
+  merged.setAttribute('aCloudHeight', new THREE.BufferAttribute(heightAttr, 1));
+  merged.computeVertexNormals();
+  return merged;
+}
+
+export const DISTANT_GROVE_VARIANT_COUNT = 2;
+
+/**
+ * Builds a lightweight 3D multi-lobed distant woodland canopy grove geometry
+ * (Variant 0: billowy broadleaf canopy cluster; Variant 1: tapered conifer/cypress ridge tuft)
+ * normalized to height [0..1] with upward-biased normals and an `aCanopyHeight` attribute
+ * so distant treeline belts look organic from both 15-degree low oblique vistas and 85-degree top-down views.
+ */
+export function createDistantForestGroveGeometry(variant = 0): THREE.BufferGeometry {
+  const v = ((variant % DISTANT_GROVE_VARIANT_COUNT) + DISTANT_GROVE_VARIANT_COUNT) % DISTANT_GROVE_VARIANT_COUNT;
+  const parts: THREE.BufferGeometry[] = [];
+
+  if (v === 1) {
+    // Variant 1: Conifer / cypress spire cluster tucked in soft woodland cushions
+    const cones: Array<{ x: number; z: number; r: number; h: number }> = [
+      { x: 0.0, z: 0.0, r: 0.34, h: 1.0 },
+      { x: -0.32, z: 0.14, r: 0.27, h: 0.78 },
+      { x: 0.28, z: -0.16, r: 0.29, h: 0.84 },
+    ];
+    for (const c of cones) {
+      const cone = new THREE.ConeGeometry(c.r, c.h, 6, 1, true);
+      cone.translate(c.x, c.h * 0.5, c.z);
+      parts.push(cone);
+    }
+    const cushions: Array<{ x: number; y: number; z: number; rx: number; ry: number; rz: number }> = [
+      { x: -0.18, y: 0.26, z: -0.22, rx: 0.42, ry: 0.30, rz: 0.38 },
+      { x: 0.24, y: 0.24, z: 0.20, rx: 0.38, ry: 0.28, rz: 0.36 },
+    ];
+    for (const s of cushions) {
+      const sph = new THREE.SphereGeometry(1, 7, 5);
+      sph.scale(s.rx, s.ry, s.rz);
+      sph.translate(s.x, s.y, s.z);
+      parts.push(sph);
+    }
+  } else {
+    // Variant 0: Billowy mixed broadleaf woodland canopy mass
+    const puffs: Array<{ x: number; y: number; z: number; rx: number; ry: number; rz: number }> = [
+      { x: 0.0, y: 0.52, z: 0.0, rx: 0.54, ry: 0.48, rz: 0.50 },
+      { x: -0.38, y: 0.38, z: 0.14, rx: 0.42, ry: 0.38, rz: 0.40 },
+      { x: 0.36, y: 0.40, z: -0.12, rx: 0.44, ry: 0.40, rz: 0.42 },
+      { x: 0.08, y: 0.34, z: 0.34, rx: 0.38, ry: 0.34, rz: 0.36 },
+      { x: -0.14, y: 0.32, z: -0.32, rx: 0.40, ry: 0.35, rz: 0.38 },
+    ];
+    for (const p of puffs) {
+      const sph = new THREE.SphereGeometry(1, 7, 5);
+      sph.scale(p.rx, p.ry, p.rz);
+      sph.translate(p.x, p.y, p.z);
+      parts.push(sph);
+    }
+  }
+
+  const merged = mergeSimpleGeometries(parts);
+  for (const part of parts) {
+    part.dispose();
+  }
+  merged.computeBoundingBox();
+  const bb = merged.boundingBox!;
+  const minY = bb.min.y;
+  const heightSpan = Math.max(0.01, bb.max.y - minY);
+  const posAttr = merged.attributes.position;
+  const heightAttr = new Float32Array(posAttr.count);
+  for (let i = 0; i < posAttr.count; i++) {
+    const normY = (posAttr.getY(i) - minY) / heightSpan;
+    posAttr.setY(i, normY);
+    heightAttr[i] = Math.max(0, Math.min(1, normY));
+  }
+  merged.setAttribute('aCanopyHeight', new THREE.BufferAttribute(heightAttr, 1));
+  merged.computeVertexNormals();
+
+  // Gently lift normals upward so distant forest crowns read like soft painterly canopies without dark undersides
+  const normAttr = merged.attributes.normal;
+  for (let i = 0; i < normAttr.count; i++) {
+    const nx = normAttr.getX(i);
+    const ny = Math.max(0.08, normAttr.getY(i) * 0.72 + 0.48);
+    const nz = normAttr.getZ(i);
+    const len = Math.hypot(nx, ny, nz) || 1;
+    normAttr.setXYZ(i, nx / len, ny / len, nz / len);
+  }
+  normAttr.needsUpdate = true;
+  return merged;
 }
 

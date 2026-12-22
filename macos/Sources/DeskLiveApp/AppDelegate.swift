@@ -8,7 +8,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let schemeHandler = LocalAssetSchemeHandler()
     private lazy var windowController = DesktopWindowController(schemeHandler: schemeHandler)
     private lazy var statusBarController = StatusBarController(schemeHandler: schemeHandler)
-    private let obstacleDetector = DesktopObstacleDetector(pollIntervalSeconds: 1.2)
+    private let obstacleDetector = DesktopObstacleDetector(pollIntervalSeconds: 5.0)
     private let envManager = LocationWeatherEnvManager()
 
     private var settings: DesktopSettingsPayload = DesktopSettingsStore.load()
@@ -19,6 +19,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         wireCallbacks()
         statusBarController.setup()
         windowController.start()
+        windowController.setOcclusionPauseEnabled(settings.powerProfile != .balanced)
         obstacleDetector.start()
         envManager.start()
     }
@@ -67,7 +68,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         windowController.onScreensChanged = { [weak self] in
-            self?.obstacleDetector.scanNow(forceEmit: true)
+            guard let self else { return }
+            if let primarySlice = self.windowController.primaryViewportSlice {
+                self.statusBarController.send(.desktopViewport(primarySlice))
+            }
+            self.obstacleDetector.scanNow(forceEmit: true, forceRefreshFinder: true)
+        }
+
+        windowController.onRenderPauseChanged = { [weak self] paused in
+            self?.obstacleDetector.setPaused(paused)
         }
 
         // 4. StatusBarController (NSPopover WebView + minimal right-click fallback menu)
@@ -104,6 +113,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         surface: DeskLiveSurface,
         screenKey: String?
     ) {
+        // 0. Push viewport slice so multi-display wallpaper WebViews stitch seamlessly into one shared ecosystem
+        if surface == .wallpaper, let screenKey, let slice = windowController.viewportSlice(forScreenKey: screenKey) {
+            send(.desktopViewport(slice), to: webView)
+        } else if let primarySlice = windowController.primaryViewportSlice {
+            send(.desktopViewport(primarySlice), to: webView)
+        }
+
         // 1. Always push current clamped settings
         send(.desktopSettings(settings), to: webView)
 
@@ -155,6 +171,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
             settings = nextSettings.clamped()
             DesktopSettingsStore.save(settings)
+            windowController.setOcclusionPauseEnabled(settings.powerProfile != .balanced)
             broadcastToAllSurfaces(.desktopSettings(settings))
 
             if !wasAvoidanceEnabled && settings.avoidanceEnabled {
@@ -191,6 +208,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         case .quitApp:
             NSApp.terminate(nil)
+
+        case .ecosystemSync(let snapshot):
+            windowController.broadcastToFollowers(.ecosystemSync(snapshot), excluding: webView)
         }
     }
 }

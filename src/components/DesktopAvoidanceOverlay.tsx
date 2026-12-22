@@ -70,6 +70,26 @@ export function DesktopAvoidanceOverlay({
 
   const { obstacles, enabled } = layout;
 
+  const detectionSourceLabel = (() => {
+    if (!isMacOSHost) {
+      return `浏览器模拟调试 · ${obstacles.length} 个模拟区域（${worldFootprintCount} 个地面禁区）`;
+    }
+    const hasAX = obstacles.some((obs) => obs.id.startsWith('desktop-ax-'));
+    const hasFinder = obstacles.some((obs) => obs.id.startsWith('desktop-finder-'));
+    const hasDSStore = obstacles.some((obs) => obs.id.startsWith('dsstore-desktop-'));
+
+    if (hasAX) {
+      return `macOS AX 精确检测 · ${obstacles.length} 个桌面区域（${worldFootprintCount} 个地面禁区）`;
+    }
+    if (hasFinder) {
+      return `macOS Finder 实时坐标 · ${obstacles.length} 个桌面区域（${worldFootprintCount} 个地面禁区）`;
+    }
+    if (hasDSStore) {
+      return `macOS .DS_Store 坐标（建议允许 Finder/辅助功能权限）· ${obstacles.length} 个区域`;
+    }
+    return `macOS 网格估算（建议允许 Finder/辅助功能权限）· ${obstacles.length} 个区域`;
+  })();
+
   return (
     <div
       className="pointer-events-none fixed inset-0 z-15 overflow-hidden select-none"
@@ -125,13 +145,7 @@ export function DesktopAvoidanceOverlay({
               : '桌面图标避让已暂停'}
           </span>
         </div>
-        <div className="text-[10px] opacity-80">
-          {isMacOSHost
-            ? hasAccessibilityPermission
-              ? `macOS 精确检测 · ${obstacles.length} 个桌面区域（${worldFootprintCount} 个地面禁区）`
-              : `macOS 估算模式（未授辅助功能权限）· ${obstacles.length} 个区域`
-            : `浏览器模拟调试 · ${obstacles.length} 个模拟区域（${worldFootprintCount} 个地面禁区）`}
-        </div>
+        <div className="text-[10px] opacity-80">{detectionSourceLabel}</div>
       </div>
     </div>
   );

@@ -75,19 +75,169 @@ public struct DesktopObstaclesPayload: Codable, Equatable, Sendable {
     public let updatedAt: Int64
     public let hasAccessibilityPermission: Bool
     public let obstacles: [DesktopObstacle]
+    /// Obstacles across all connected displays normalized to the unified desktop span `[0..1]`.
+    public let globalObstacles: [DesktopObstacle]?
+    /// Per-display normalized obstacles keyed by `screenKey`, used for parallel multi-viewpoint avoidance.
+    public let obstaclesByScreen: [String: [DesktopObstacle]]?
 
     public init(
         screenWidth: Double,
         screenHeight: Double,
         updatedAt: Int64,
         hasAccessibilityPermission: Bool,
-        obstacles: [DesktopObstacle]
+        obstacles: [DesktopObstacle],
+        globalObstacles: [DesktopObstacle]? = nil,
+        obstaclesByScreen: [String: [DesktopObstacle]]? = nil
     ) {
         self.screenWidth = screenWidth
         self.screenHeight = screenHeight
         self.updatedAt = updatedAt
         self.hasAccessibilityPermission = hasAccessibilityPermission
         self.obstacles = obstacles
+        self.globalObstacles = globalObstacles
+        self.obstaclesByScreen = obstaclesByScreen
+    }
+}
+
+public struct DesktopScreenSliceInfo: Codable, Equatable, Sendable {
+    public let screenKey: String
+    public let isPrimary: Bool
+    public let offsetX: Double
+    public let offsetY: Double
+    public let width: Double
+    public let height: Double
+
+    public init(
+        screenKey: String,
+        isPrimary: Bool,
+        offsetX: Double,
+        offsetY: Double,
+        width: Double,
+        height: Double
+    ) {
+        self.screenKey = screenKey
+        self.isPrimary = isPrimary
+        self.offsetX = offsetX
+        self.offsetY = offsetY
+        self.width = width
+        self.height = height
+    }
+}
+
+public struct DesktopViewportSlicePayload: Codable, Equatable, Sendable {
+    public let screenKey: String
+    public let isPrimary: Bool
+    public let screenCount: Int
+    public let fullWidth: Double
+    public let fullHeight: Double
+    public let offsetX: Double
+    public let offsetY: Double
+    public let width: Double
+    public let height: Double
+    public let allScreens: [DesktopScreenSliceInfo]?
+
+    public init(
+        screenKey: String,
+        isPrimary: Bool,
+        screenCount: Int,
+        fullWidth: Double,
+        fullHeight: Double,
+        offsetX: Double,
+        offsetY: Double,
+        width: Double,
+        height: Double,
+        allScreens: [DesktopScreenSliceInfo]? = nil
+    ) {
+        self.screenKey = screenKey
+        self.isPrimary = isPrimary
+        self.screenCount = screenCount
+        self.fullWidth = fullWidth
+        self.fullHeight = fullHeight
+        self.offsetX = offsetX
+        self.offsetY = offsetY
+        self.width = width
+        self.height = height
+        self.allScreens = allScreens
+    }
+}
+
+public struct SyncedAnimalPose: Codable, Equatable, Sendable {
+    public let x: Double
+    public let y: Double?
+    public let z: Double
+    public let yaw: Double
+    public let activity: String
+    public let gaitPhase: Double
+    public let targetX: Double?
+    public let targetY: Double?
+    public let targetZ: Double?
+    public let perchId: String?
+
+    public init(
+        x: Double,
+        y: Double? = nil,
+        z: Double,
+        yaw: Double,
+        activity: String,
+        gaitPhase: Double,
+        targetX: Double? = nil,
+        targetY: Double? = nil,
+        targetZ: Double? = nil,
+        perchId: String? = nil
+    ) {
+        self.x = x
+        self.y = y
+        self.z = z
+        self.yaw = yaw
+        self.activity = activity
+        self.gaitPhase = gaitPhase
+        self.targetX = targetX
+        self.targetY = targetY
+        self.targetZ = targetZ
+        self.perchId = perchId
+    }
+}
+
+public struct EcosystemSyncSnapshot: Codable, Equatable, Sendable {
+    public let elapsed: Double
+    public let worldDay: Double
+    public let windPhase: Double
+    public let snowDepth: Double
+    public let pondWaterDelta: Double
+    public let pondOverflow: Double
+    public let fox: SyncedAnimalPose
+    public let deer: SyncedAnimalPose
+    public let rabbits: [SyncedAnimalPose]
+    public let sparrows: [SyncedAnimalPose]
+    public let owls: [SyncedAnimalPose]
+    public let hedgehogs: [SyncedAnimalPose]
+
+    public init(
+        elapsed: Double,
+        worldDay: Double,
+        windPhase: Double,
+        snowDepth: Double,
+        pondWaterDelta: Double,
+        pondOverflow: Double,
+        fox: SyncedAnimalPose,
+        deer: SyncedAnimalPose,
+        rabbits: [SyncedAnimalPose],
+        sparrows: [SyncedAnimalPose],
+        owls: [SyncedAnimalPose],
+        hedgehogs: [SyncedAnimalPose]
+    ) {
+        self.elapsed = elapsed
+        self.worldDay = worldDay
+        self.windPhase = windPhase
+        self.snowDepth = snowDepth
+        self.pondWaterDelta = pondWaterDelta
+        self.pondOverflow = pondOverflow
+        self.fox = fox
+        self.deer = deer
+        self.rabbits = rabbits
+        self.sparrows = sparrows
+        self.owls = owls
+        self.hedgehogs = hedgehogs
     }
 }
 
@@ -197,6 +347,8 @@ public enum HostToWebMessage: Equatable, Sendable {
     case desktopObstacles(DesktopObstaclesPayload)
     case desktopEnv(DesktopEnvPayload)
     case desktopSettings(DesktopSettingsPayload)
+    case desktopViewport(DesktopViewportSlicePayload)
+    case ecosystemSync(EcosystemSyncSnapshot)
 
     private struct Envelope<Payload: Encodable>: Encodable {
         let type: String
@@ -214,6 +366,10 @@ public enum HostToWebMessage: Equatable, Sendable {
             data = try encoder.encode(Envelope(type: "desktop-env", payload: payload))
         case .desktopSettings(let payload):
             data = try encoder.encode(Envelope(type: "desktop-settings", payload: payload.clamped()))
+        case .desktopViewport(let payload):
+            data = try encoder.encode(Envelope(type: "desktop-viewport", payload: payload))
+        case .ecosystemSync(let payload):
+            data = try encoder.encode(Envelope(type: "ecosystem-sync", payload: payload))
         }
         guard let json = String(data: data, encoding: .utf8) else {
             throw NSError(domain: "DeskLiveBridge", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to encode UTF-8 JSON"])
@@ -284,6 +440,7 @@ public enum WebToHostMessage: Equatable, Sendable {
     case openPermissionSettings(PermissionSettingsKind)
     case openEnvFolder
     case quitApp
+    case ecosystemSync(EcosystemSyncSnapshot)
 
     public static func parse(body: Any) -> WebToHostMessage? {
         if let jsonString = body as? String,
@@ -355,6 +512,15 @@ public enum WebToHostMessage: Equatable, Sendable {
 
         case "quit-app":
             return .quitApp
+
+        case "ecosystem-sync":
+            guard let payload,
+                  JSONSerialization.isValidJSONObject(payload),
+                  let data = try? JSONSerialization.data(withJSONObject: payload),
+                  let snapshot = try? JSONDecoder().decode(EcosystemSyncSnapshot.self, from: data) else {
+                return nil
+            }
+            return .ecosystemSync(snapshot)
 
         default:
             return nil

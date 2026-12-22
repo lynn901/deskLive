@@ -8,6 +8,8 @@
     <string>DeskLive</string>
     <key>CFBundleExecutable</key>
     <string>DeskLiveApp</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.desklive.app</string>
     <key>CFBundleInfoDictionaryVersion</key>

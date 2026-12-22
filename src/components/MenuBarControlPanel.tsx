@@ -9,6 +9,7 @@ import {
   Eye,
   FolderOpen,
   LayoutGrid,
+  Leaf,
   Loader2,
   LocateFixed,
   MapPin,
@@ -33,6 +34,7 @@ import {
   formatSyncTimestamp,
   type DesktopEnvSyncStatus,
   type DesktopSettingsPayload,
+  type DesktopViewportSlicePayload,
 } from '../desktop/macosBridge';
 import {
   DESKTOP_SIMULATION_PRESETS,
@@ -45,6 +47,7 @@ import {
 } from '../scene/realEnvLogic';
 import { TERRAIN_PRESETS, type TerrainPresetId } from '../scene/terrainMath';
 import {
+  POWER_PROFILE_PRESETS,
   WORLD_AREA_PRESETS,
   formatWorldAreaLabel,
 } from '../scene/worldScaleLogic';
@@ -57,6 +60,9 @@ import {
   TOP_DOWN_PITCH_DEFAULT,
   TOP_DOWN_YAW_DEFAULT,
   TOP_DOWN_ZOOM_DEFAULT,
+  VIEWPOINT_OFFSET_MIN,
+  VIEWPOINT_OFFSET_MAX,
+  VIEWPOINT_PRESETS,
 } from '../scene/physicsLogic';
 
 export interface MenuBarControlPanelProps {
@@ -81,6 +87,10 @@ export interface MenuBarControlPanelProps {
   obstacleCount: number;
   avoidedTreeCount: number;
   hasAccessibilityPermission: boolean;
+  /** Number of connected displays sharing the unified ecosystem. */
+  screenCount?: number;
+  /** Multi-display viewport layout for visualizing parallel viewpoint positions. */
+  viewportSlice?: DesktopViewportSlicePayload | null;
   /** Browser-only desktop icon simulation preset. */
   simPreset?: DesktopSimulationPresetId;
   onSimPresetChange?: (preset: DesktopSimulationPresetId) => void;
@@ -123,6 +133,8 @@ export function MenuBarControlPanel({
   obstacleCount,
   avoidedTreeCount,
   hasAccessibilityPermission,
+  screenCount,
+  viewportSlice,
   simPreset = 'none',
   onSimPresetChange,
   onClosePreview,
@@ -133,6 +145,7 @@ export function MenuBarControlPanel({
   const [searchResults, setSearchResults] = useState<GeoLocationChoice[]>([]);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [envExpanded, setEnvExpanded] = useState(false);
+  const [iconLoadFailed, setIconLoadFailed] = useState(false);
   const [copiedEnv, setCopiedEnv] = useState(false);
 
   const envEntries = STANDARD_DESKLIVE_ENV_KEYS.filter((key) =>
@@ -144,7 +157,10 @@ export function MenuBarControlPanel({
   const isTopDownModified =
     Math.abs(settings.cameraPitchDeg - TOP_DOWN_PITCH_DEFAULT) > 0.5 ||
     Math.abs(settings.cameraYawDeg - TOP_DOWN_YAW_DEFAULT) > 0.5 ||
-    Math.abs(settings.cameraZoom - TOP_DOWN_ZOOM_DEFAULT) > 0.02;
+    Math.abs(settings.cameraZoom - TOP_DOWN_ZOOM_DEFAULT) > 0.02 ||
+    settings.cameraViewMode !== 'parallel' ||
+    Math.abs(settings.viewpointX) > 0.5 ||
+    Math.abs(settings.viewpointZ) > 0.5;
 
   const handleCopyExports = async () => {
     const script = formatShellEnvExports(activeEnvVars);
@@ -192,7 +208,21 @@ export function MenuBarControlPanel({
       cameraPitchDeg: TOP_DOWN_PITCH_DEFAULT,
       cameraYawDeg: TOP_DOWN_YAW_DEFAULT,
       cameraZoom: TOP_DOWN_ZOOM_DEFAULT,
+      cameraViewMode: 'parallel',
+      viewpointX: 0,
+      viewpointZ: 0,
     });
+  };
+
+  const updateViewpointFromPad = (clientX: number, clientY: number, el: HTMLDivElement) => {
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 1 || rect.height <= 1) return;
+    const nx = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const nz = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
+    const span = VIEWPOINT_OFFSET_MAX - VIEWPOINT_OFFSET_MIN;
+    const vx = Math.round(VIEWPOINT_OFFSET_MIN + nx * span);
+    const vz = Math.round(VIEWPOINT_OFFSET_MIN + nz * span);
+    onUpdateSettings({ viewpointX: vx, viewpointZ: vz });
   };
 
   // Storybook watercolor cream-paper (day) & midnight-ink (night) palette
@@ -216,8 +246,8 @@ export function MenuBarControlPanel({
 
   const containerSizeClass =
     variant === 'menubar'
-      ? 'h-screen w-full overflow-y-auto px-3.5 py-3'
-      : 'max-h-[calc(100vh-5rem)] w-[356px] max-w-[calc(100vw-1.5rem)] overflow-y-auto rounded-2xl border p-3.5 shadow-[0_18px_42px_rgba(18,30,22,0.22)] backdrop-blur-md';
+      ? 'h-screen w-full overflow-y-auto no-scrollbar px-3.5 py-3'
+      : 'max-h-[calc(100vh-5rem)] w-[356px] max-w-[calc(100vw-1.5rem)] overflow-y-auto no-scrollbar rounded-2xl border p-3.5 shadow-[0_18px_42px_rgba(18,30,22,0.22)] backdrop-blur-md';
 
   return (
     <section
@@ -230,15 +260,26 @@ export function MenuBarControlPanel({
       {/* Header */}
       <div className="flex items-center justify-between gap-2 pb-2.5">
         <div className="flex items-center gap-2 min-w-0">
-          <div
-            className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border ${
-              isNight
-                ? 'border-[#8BC69D]/30 bg-[#1F3A32] text-[#9ED6AF]'
-                : 'border-[#365E3B]/25 bg-[#E5F0E2] text-[#2F5B35]'
-            }`}
-          >
-            <Trees className="h-4 w-4" aria-hidden="true" />
-          </div>
+          {!iconLoadFailed ? (
+            <img
+              src="./app-icon-64.png"
+              alt=""
+              onError={() => setIconLoadFailed(true)}
+              className={`h-7 w-7 shrink-0 rounded-lg object-cover shadow-xs ring-1 ${
+                isNight ? 'ring-[#C8DAE6]/25' : 'ring-[#1E2B22]/18'
+              }`}
+            />
+          ) : (
+            <div
+              className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border ${
+                isNight
+                  ? 'border-[#8BC69D]/30 bg-[#1F3A32] text-[#9ED6AF]'
+                  : 'border-[#365E3B]/25 bg-[#E5F0E2] text-[#2F5B35]'
+              }`}
+            >
+              <Trees className="h-4 w-4" aria-hidden="true" />
+            </div>
+          )}
           <div className="min-w-0">
             <div className="flex items-center gap-1.5">
               <h1 className="font-storybook truncate text-[15px] font-semibold tracking-wide">
@@ -258,6 +299,17 @@ export function MenuBarControlPanel({
                 )}
                 {isNight ? '静夜' : '白昼'}
               </span>
+              {typeof screenCount === 'number' && screenCount > 1 && (
+                <span
+                  className={`inline-flex items-center rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
+                    isNight
+                      ? 'bg-[#1D3E36] text-[#9ED6AF]'
+                      : 'bg-[#DFEFE0] text-[#285330]'
+                  }`}
+                >
+                  {screenCount} 屏共享生态
+                </span>
+              )}
             </div>
             <p className={`truncate text-[10px] ${mutedClass}`}>
               俯视实境森林 · 自动避让桌面图标
@@ -587,7 +639,7 @@ export function MenuBarControlPanel({
               )}
 
               <div
-                className={`max-h-36 overflow-y-auto rounded-lg border p-2 font-mono text-[10px] leading-relaxed ${
+                className={`max-h-36 overflow-y-auto no-scrollbar rounded-lg border p-2 font-mono text-[10px] leading-relaxed ${
                   isNight
                     ? 'border-[#C8DAE6]/14 bg-[#0C1621] text-[#C8DFEC]'
                     : 'border-[#1E2B22]/12 bg-[#FFFEF8] text-[#223428]'
@@ -610,12 +662,12 @@ export function MenuBarControlPanel({
           )}
         </div>
 
-        {/* Section B: Controllable Top-Down Camera View */}
+        {/* Section B: Parallel Multi-Viewpoint & Controllable Top-Down Camera */}
         <div className={`rounded-xl border p-3 ${cardClass}`}>
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5">
               <Compass className={`h-3.5 w-3.5 ${accentTextClass}`} aria-hidden="true" />
-              <h2 className="text-xs font-semibold tracking-wide">俯视视角控制</h2>
+              <h2 className="text-xs font-semibold tracking-wide">俯视视角与视点</h2>
             </div>
             <button
               type="button"
@@ -624,8 +676,205 @@ export function MenuBarControlPanel({
               className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-medium transition-colors disabled:opacity-45 ${subtleBtnClass}`}
             >
               <RotateCcw className="h-2.5 w-2.5" aria-hidden="true" />
-              <span>重置俯视角</span>
+              <span>重置</span>
             </button>
+          </div>
+
+          {/* Viewpoint Mode Toggle: Parallel Multi-Viewpoint vs Single Panoramic Frustum */}
+          <div className="mt-2.5 grid grid-cols-2 gap-1.5 text-[11px]">
+            <button
+              type="button"
+              aria-pressed={settings.cameraViewMode === 'parallel'}
+              onClick={() => onUpdateSettings({ cameraViewMode: 'parallel' })}
+              className={`rounded-lg border px-2 py-1 font-medium transition-colors ${
+                settings.cameraViewMode === 'parallel' ? activeChipClass : subtleBtnClass
+              }`}
+            >
+              平行多视点
+            </button>
+            <button
+              type="button"
+              aria-pressed={settings.cameraViewMode === 'single'}
+              onClick={() => onUpdateSettings({ cameraViewMode: 'single' })}
+              className={`rounded-lg border px-2 py-1 font-medium transition-colors ${
+                settings.cameraViewMode === 'single' ? activeChipClass : subtleBtnClass
+              }`}
+            >
+              单一全景视点
+            </button>
+          </div>
+          <p className={`mt-1 text-[10px] leading-snug ${mutedClass}`}>
+            {settings.cameraViewMode === 'parallel'
+              ? '每块屏幕拥有平行视线与独立机位，消除多屏边缘拉伸。'
+              : '所有屏幕共享同一透视中心，拼接为单一超宽画幅。'}
+          </p>
+
+          {/* Interactive 2D Viewpoint Position Pad */}
+          <div className="mt-2.5">
+            <div className="mb-1 flex items-center justify-between text-[11px]">
+              <span className={mutedClass}>视点位置（点击或拖动定位）</span>
+              <span className="font-medium tabular-nums">
+                X {settings.viewpointX >= 0 ? '+' : ''}
+                {Math.round(settings.viewpointX)}m · Z {settings.viewpointZ >= 0 ? '+' : ''}
+                {Math.round(settings.viewpointZ)}m
+              </span>
+            </div>
+            <div
+              role="application"
+              aria-label="视点位置定位板"
+              onPointerDown={(e) => {
+                e.currentTarget.setPointerCapture(e.pointerId);
+                updateViewpointFromPad(e.clientX, e.clientY, e.currentTarget);
+              }}
+              onPointerMove={(e) => {
+                if ((e.buttons & 1) === 0) return;
+                updateViewpointFromPad(e.clientX, e.clientY, e.currentTarget);
+              }}
+              className={`relative h-24 w-full cursor-crosshair overflow-hidden rounded-lg border ${
+                isNight
+                  ? 'border-[#C8DAE6]/20 bg-[#10202F]'
+                  : 'border-[#1E2B22]/18 bg-[#E9F1E2]'
+              }`}
+              style={{
+                backgroundImage: isNight
+                  ? 'linear-gradient(to right, rgba(200,218,230,0.08) 1px, transparent 1px), linear-gradient(to bottom, rgba(200,218,230,0.08) 1px, transparent 1px)'
+                  : 'linear-gradient(to right, rgba(30,43,34,0.08) 1px, transparent 1px), linear-gradient(to bottom, rgba(30,43,34,0.08) 1px, transparent 1px)',
+                backgroundSize: '20% 25%',
+              }}
+            >
+              {/* Pond reference indicator */}
+              <div
+                aria-hidden="true"
+                className={`pointer-events-none absolute h-3.5 w-6 -translate-x-1/2 -translate-y-1/2 rounded-full border ${
+                  isNight
+                    ? 'border-[#7AC4D6]/40 bg-[#2E6B7E]/45'
+                    : 'border-[#3E8599]/40 bg-[#7AC4D6]/50'
+                }`}
+                style={{ left: '53%', top: '61%' }}
+              />
+
+              {/* Multi-screen parallel viewpoint markers */}
+              {settings.cameraViewMode === 'parallel' &&
+                viewportSlice &&
+                viewportSlice.screenCount > 1 &&
+                viewportSlice.allScreens &&
+                viewportSlice.allScreens.map((s) => {
+                  const dxNorm =
+                    ((s.offsetX + s.width * 0.5) / Math.max(1, viewportSlice.fullWidth) - 0.5) * 28;
+                  const dyNorm =
+                    ((s.offsetY + s.height * 0.5) / Math.max(1, viewportSlice.fullHeight) - 0.5) * 18;
+                  const centerU =
+                    ((settings.viewpointX - VIEWPOINT_OFFSET_MIN) /
+                      (VIEWPOINT_OFFSET_MAX - VIEWPOINT_OFFSET_MIN)) *
+                    100;
+                  const centerV =
+                    ((settings.viewpointZ - VIEWPOINT_OFFSET_MIN) /
+                      (VIEWPOINT_OFFSET_MAX - VIEWPOINT_OFFSET_MIN)) *
+                    100;
+                  const leftPct = Math.max(6, Math.min(94, centerU + dxNorm));
+                  const topPct = Math.max(8, Math.min(92, centerV + dyNorm));
+                  return (
+                    <span
+                      key={s.screenKey}
+                      aria-hidden="true"
+                      className={`pointer-events-none absolute h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full border ${
+                        s.isPrimary
+                          ? 'border-[#FAF8EC] bg-[#365E3B] shadow-sm'
+                          : 'border-[#FAF8EC]/90 bg-[#E08A43]/90 shadow-sm'
+                      }`}
+                      style={{ left: `${leftPct}%`, top: `${topPct}%` }}
+                    />
+                  );
+                })}
+
+              {/* Primary anchor dot */}
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full border border-[#FAF8EC] bg-[#365E3B] shadow"
+                style={{
+                  left: `${
+                    ((settings.viewpointX - VIEWPOINT_OFFSET_MIN) /
+                      (VIEWPOINT_OFFSET_MAX - VIEWPOINT_OFFSET_MIN)) *
+                    100
+                  }%`,
+                  top: `${
+                    ((settings.viewpointZ - VIEWPOINT_OFFSET_MIN) /
+                      (VIEWPOINT_OFFSET_MAX - VIEWPOINT_OFFSET_MIN)) *
+                    100
+                  }%`,
+                }}
+              />
+              <span className={`pointer-events-none absolute bottom-1 left-1.5 text-[9px] ${mutedClass}`}>
+                西(-X)
+              </span>
+              <span className={`pointer-events-none absolute right-1.5 bottom-1 text-[9px] ${mutedClass}`}>
+                东(+X)
+              </span>
+              <span className={`pointer-events-none absolute top-1 left-1.5 text-[9px] ${mutedClass}`}>
+                北(-Z)
+              </span>
+            </div>
+
+            {/* Quick landmark viewpoint presets */}
+            <div className="mt-1.5 grid grid-cols-4 gap-1 text-[10px]">
+              {VIEWPOINT_PRESETS.map((vp) => {
+                const active =
+                  Math.abs(settings.viewpointX - vp.x) <= 1 &&
+                  Math.abs(settings.viewpointZ - vp.z) <= 1;
+                return (
+                  <button
+                    key={vp.id}
+                    type="button"
+                    onClick={() => onUpdateSettings({ viewpointX: vp.x, viewpointZ: vp.z })}
+                    className={`rounded-md border px-1 py-1 font-medium transition-colors ${
+                      active ? activeChipClass : subtleBtnClass
+                    }`}
+                  >
+                    {vp.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Fine X / Z sliders */}
+            <div className="mt-2 grid grid-cols-2 gap-2 text-[10px]">
+              <div>
+                <div className="mb-0.5 flex justify-between">
+                  <label htmlFor="viewpoint-x-slider" className={mutedClass}>
+                    东西 (X)
+                  </label>
+                  <span className="tabular-nums">{Math.round(settings.viewpointX)}m</span>
+                </div>
+                <input
+                  id="viewpoint-x-slider"
+                  type="range"
+                  min={DESKTOP_SETTINGS_LIMITS.viewpointMin}
+                  max={DESKTOP_SETTINGS_LIMITS.viewpointMax}
+                  step={1}
+                  value={settings.viewpointX}
+                  onChange={(e) => onUpdateSettings({ viewpointX: Number(e.target.value) })}
+                  className="ink-slider w-full"
+                />
+              </div>
+              <div>
+                <div className="mb-0.5 flex justify-between">
+                  <label htmlFor="viewpoint-z-slider" className={mutedClass}>
+                    南北 (Z)
+                  </label>
+                  <span className="tabular-nums">{Math.round(settings.viewpointZ)}m</span>
+                </div>
+                <input
+                  id="viewpoint-z-slider"
+                  type="range"
+                  min={DESKTOP_SETTINGS_LIMITS.viewpointMin}
+                  max={DESKTOP_SETTINGS_LIMITS.viewpointMax}
+                  step={1}
+                  value={settings.viewpointZ}
+                  onChange={(e) => onUpdateSettings({ viewpointZ: Number(e.target.value) })}
+                  className="ink-slider w-full"
+                />
+              </div>
+            </div>
           </div>
 
           <div className="mt-2.5 space-y-2.5 text-[11px]">
@@ -775,6 +1024,40 @@ export function MenuBarControlPanel({
                 );
               })}
             </div>
+          </div>
+
+          {/* Power / Eco Performance Profile */}
+          <div className="mt-2.5">
+            <div className="mb-1 flex items-center justify-between text-[11px]">
+              <span className={`inline-flex items-center gap-1 ${mutedClass}`}>
+                <Leaf className="h-3 w-3" aria-hidden="true" />
+                能耗与省电档位
+              </span>
+              <span className="font-medium">
+                {POWER_PROFILE_PRESETS.find((p) => p.id === settings.powerProfile)?.label ?? '均衡'}
+              </span>
+            </div>
+            <div className="grid grid-cols-3 gap-1.5">
+              {POWER_PROFILE_PRESETS.map((preset) => {
+                const active = settings.powerProfile === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => onUpdateSettings({ powerProfile: preset.id })}
+                    className={`rounded-md border py-1 text-[11px] font-medium transition-colors ${
+                      active ? activeChipClass : subtleBtnClass
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+            <p className={`mt-1 text-[10px] leading-relaxed ${mutedClass}`}>
+              {POWER_PROFILE_PRESETS.find((p) => p.id === settings.powerProfile)?.description}
+            </p>
           </div>
 
           {/* Desktop Icon Avoidance Toggles */}

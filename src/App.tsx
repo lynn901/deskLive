@@ -31,6 +31,7 @@ import {
   isMacOSDesktopHost,
   requestHostRefreshLocation,
   sanitizeDesktopSettings,
+  sendHostEcosystemSync,
   sendHostOpenEnvFolder,
   sendHostOpenPermissionSettings,
   sendHostQuitApp,
@@ -41,6 +42,7 @@ import {
   subscribeMacOSHostMessages,
   type DesktopEnvSyncStatus,
   type DesktopSettingsPayload,
+  type DesktopViewportSlicePayload,
 } from './desktop/macosBridge';
 
 const INITIAL_HUD: WorldHudSnapshot = {
@@ -85,6 +87,7 @@ interface ActiveAtmosphereState {
   sunAzimuthDeg: number;
   moonPhase: number;
   weather: WeatherType;
+  cloudCoverPct: number | null;
   rainIntensity: number;
   snowIntensity: number;
   windStrength: number;
@@ -98,6 +101,7 @@ const DEFAULT_ATMOSPHERE: ActiveAtmosphereState = {
   sunAzimuthDeg: 318,
   moonPhase: 0.18,
   weather: 'sunny',
+  cloudCoverPct: null,
   rainIntensity: DEFAULT_PRECIPITATION_INTENSITY,
   snowIntensity: DEFAULT_PRECIPITATION_INTENSITY,
   windStrength: 0.65,
@@ -129,6 +133,11 @@ export default function App() {
 
   // Desktop obstacles (native macOS host or browser preview simulator)
   const [hostObstacles, setHostObstacles] = useState<DesktopObstacleRect[]>([]);
+  const [hostGlobalObstacles, setHostGlobalObstacles] = useState<DesktopObstacleRect[]>([]);
+  const [hostObstaclesByScreen, setHostObstaclesByScreen] = useState<
+    Record<string, DesktopObstacleRect[]>
+  >({});
+  const [viewportSlice, setViewportSlice] = useState<DesktopViewportSlicePayload | null>(null);
   const [hasAccessibilityPermission, setHasAccessibilityPermission] = useState<boolean>(true);
   const [simPreset, setSimPreset] = useState<DesktopSimulationPresetId>('none');
 
@@ -171,11 +180,17 @@ export default function App() {
     settings,
     atmosphere,
     activeObstacles,
+    hostGlobalObstacles,
+    hostObstaclesByScreen,
+    viewportSlice,
   });
   latestWorldSyncRef.current = {
     settings,
     atmosphere,
     activeObstacles,
+    hostGlobalObstacles,
+    hostObstaclesByScreen,
+    viewportSlice,
   };
 
   const resolveEnvTerrainPreset = useCallback((cfg: ForestEnvironmentConfig): TerrainPresetId => {
@@ -196,6 +211,7 @@ export default function App() {
       world.setTimeOfDay(atmo.timeOfDay);
       world.setRainIntensity(atmo.rainIntensity);
       world.setSnowIntensity(atmo.snowIntensity);
+      world.setCloudCover(atmo.cloudCoverPct);
       world.setWeather(atmo.weather);
       world.setWindStrength(atmo.windStrength);
       world.setWindDirection(atmo.windDirectionDeg);
@@ -214,6 +230,7 @@ export default function App() {
         sunAzimuthDeg: cfg.sunAzimuthDeg,
         moonPhase: cfg.moonPhase,
         weather: cfg.weather,
+        cloudCoverPct: typeof cfg.cloudCoverPct === 'number' ? cfg.cloudCoverPct : null,
         rainIntensity: cfg.rainIntensity,
         snowIntensity: cfg.snowIntensity,
         windStrength: cfg.windStrength,
@@ -293,27 +310,61 @@ export default function App() {
     worldRef.current = world;
 
     const latest = latestWorldSyncRef.current;
+    world.setEcosystemSyncEmitter((snap) => {
+      sendHostEcosystemSync(snap);
+    });
+    if (latest.viewportSlice) {
+      world.setViewportSlice(latest.viewportSlice);
+    }
     world.setTopDownCameraAngle(
       latest.settings.cameraPitchDeg,
       latest.settings.cameraYawDeg,
       latest.settings.cameraZoom,
       true,
+      latest.settings.cameraViewMode,
+      latest.settings.viewpointX,
+      latest.settings.viewpointZ,
     );
     applyAtmosphereToWorld(world, latest.atmosphere);
+    world.setPowerProfile(latest.settings.powerProfile);
     world.setAudioVolume(latest.settings.audioVolume);
     if (latest.settings.audioEnabled) {
       world.setAudioEnabled(true);
     }
-    world.setDesktopAvoidance(latest.activeObstacles, latest.settings.avoidanceEnabled);
+    world.setDesktopAvoidance(
+      latest.activeObstacles,
+      latest.settings.avoidanceEnabled,
+      isMacOSHost ? latest.hostGlobalObstacles : undefined,
+      isMacOSHost ? latest.hostObstaclesByScreen : undefined,
+    );
     hasMountedWorldOnceRef.current = true;
+    const win = window as unknown as {
+      __DESKLIVE_SET_PAUSED__?: (paused: boolean) => void;
+    };
+    win.__DESKLIVE_SET_PAUSED__ = (paused: boolean) => {
+      const w = worldRef.current;
+      if (!w) return;
+      w.setRenderPaused(paused);
+      if (!paused && latestWorldSyncRef.current.settings.audioEnabled) {
+        w.setAudioEnabled(true);
+      }
+    };
 
     return () => {
+      delete win.__DESKLIVE_SET_PAUSED__;
+      world.setEcosystemSyncEmitter(undefined);
       world.dispose();
       worldRef.current = null;
     };
-  }, [isMenuBarOnly, settings.terrainPreset, settings.worldAreaScale, applyAtmosphereToWorld]);
+  }, [isMenuBarOnly, isMacOSHost, settings.terrainPreset, settings.worldAreaScale, applyAtmosphereToWorld]);
 
-  // 2. Sync top-down camera pitch / yaw / zoom smoothly into 3D forest
+  // 1b. Sync multi-display viewport slice into 3D panoramic camera
+  useEffect(() => {
+    if (isMenuBarOnly || !hasMountedWorldOnceRef.current) return;
+    worldRef.current?.setViewportSlice(viewportSlice);
+  }, [isMenuBarOnly, viewportSlice]);
+
+  // 2. Sync top-down camera pitch / yaw / zoom / parallel mode / viewpoint offset smoothly into 3D forest
   useEffect(() => {
     if (isMenuBarOnly || !hasMountedWorldOnceRef.current) return;
     worldRef.current?.setTopDownCameraAngle(
@@ -321,14 +372,37 @@ export default function App() {
       settings.cameraYawDeg,
       settings.cameraZoom,
       false,
+      settings.cameraViewMode,
+      settings.viewpointX,
+      settings.viewpointZ,
     );
-  }, [isMenuBarOnly, settings.cameraPitchDeg, settings.cameraYawDeg, settings.cameraZoom]);
+  }, [
+    isMenuBarOnly,
+    settings.cameraPitchDeg,
+    settings.cameraYawDeg,
+    settings.cameraZoom,
+    settings.cameraViewMode,
+    settings.viewpointX,
+    settings.viewpointZ,
+  ]);
 
   // 3. Sync desktop obstacle list & avoidance toggle into 3D forest
   useEffect(() => {
     if (isMenuBarOnly) return;
-    worldRef.current?.setDesktopAvoidance(activeObstacles, settings.avoidanceEnabled);
-  }, [isMenuBarOnly, activeObstacles, settings.avoidanceEnabled]);
+    worldRef.current?.setDesktopAvoidance(
+      activeObstacles,
+      settings.avoidanceEnabled,
+      isMacOSHost ? hostGlobalObstacles : undefined,
+      isMacOSHost ? hostObstaclesByScreen : undefined,
+    );
+  }, [
+    isMenuBarOnly,
+    isMacOSHost,
+    activeObstacles,
+    hostGlobalObstacles,
+    hostObstaclesByScreen,
+    settings.avoidanceEnabled,
+  ]);
 
   // 4. Sync ambient audio settings into 3D forest
   useEffect(() => {
@@ -337,6 +411,12 @@ export default function App() {
     worldRef.current?.setAudioEnabled(settings.audioEnabled);
   }, [isMenuBarOnly, settings.audioEnabled, settings.audioVolume]);
 
+  // 4b. Hot-swap power / eco profile without rebuilding the 3D forest
+  useEffect(() => {
+    if (isMenuBarOnly || !hasMountedWorldOnceRef.current) return;
+    worldRef.current?.setPowerProfile(settings.powerProfile);
+  }, [isMenuBarOnly, settings.powerProfile]);
+
   // 5. Subscribe to macOS native host Bridge Contract v2 messages
   useEffect(() => {
     const targetSurface = isMenuBarOnly ? 'menubar' : 'wallpaper';
@@ -344,7 +424,25 @@ export default function App() {
       (msg) => {
         if (msg.type === 'desktop-obstacles') {
           setHostObstacles(Array.isArray(msg.payload.obstacles) ? msg.payload.obstacles : []);
+          setHostGlobalObstacles(
+            Array.isArray(msg.payload.globalObstacles) ? msg.payload.globalObstacles : [],
+          );
+          setHostObstaclesByScreen(
+            msg.payload.obstaclesByScreen && typeof msg.payload.obstaclesByScreen === 'object'
+              ? msg.payload.obstaclesByScreen
+              : {},
+          );
           setHasAccessibilityPermission(Boolean(msg.payload.hasAccessibilityPermission));
+          return;
+        }
+
+        if (msg.type === 'desktop-viewport') {
+          setViewportSlice(msg.payload);
+          return;
+        }
+
+        if (msg.type === 'ecosystem-sync') {
+          worldRef.current?.applyEcosystemSyncSnapshot(msg.payload);
           return;
         }
 
@@ -640,6 +738,8 @@ export default function App() {
           obstacleCount={activeObstacles.length}
           avoidedTreeCount={hud.avoidedTreeCount}
           hasAccessibilityPermission={hasAccessibilityPermission}
+          screenCount={viewportSlice?.screenCount}
+          viewportSlice={viewportSlice}
         />
       </main>
     );

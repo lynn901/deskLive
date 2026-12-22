@@ -122,18 +122,92 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate, WK
     private func setupStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
-            if let symbol = NSImage(systemSymbolName: "leaf.fill", accessibilityDescription: "DeskLive") {
-                symbol.isTemplate = true
-                button.image = symbol
-            } else {
-                button.title = "DeskLive"
-            }
+            let icon = Self.makeMenuBarTemplateIcon()
+            icon.accessibilityDescription = "DeskLive"
+            button.image = icon
+            button.imagePosition = .imageOnly
             button.toolTip = "DeskLive · 绿野绘卷（左键打开控制面板，右键快捷菜单）"
             button.target = self
             button.action = #selector(handleStatusButtonAction(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
         statusItem = item
+    }
+
+    /// Draws a crisp 18x18 pt storybook valley template icon (rolling hill + rounded lone tree + tiny bird/leaf)
+    /// that automatically adapts to macOS light and dark menu bars.
+    static func makeMenuBarTemplateIcon() -> NSImage {
+        let size = NSSize(width: 18, height: 18)
+        let image = NSImage(size: size, flipped: false) { _ in
+            NSColor.black.setFill()
+            NSColor.black.setStroke()
+
+            // Rolling foreground & distant hill arcs
+            let farHill = NSBezierPath()
+            farHill.move(to: NSPoint(x: 1.5, y: 4.1))
+            farHill.curve(to: NSPoint(x: 16.5, y: 4.6),
+                          controlPoint1: NSPoint(x: 6.2, y: 7.4),
+                          controlPoint2: NSPoint(x: 12.2, y: 6.6))
+            farHill.lineWidth = 1.25
+            farHill.lineCapStyle = .round
+            farHill.stroke()
+
+            let nearHill = NSBezierPath()
+            nearHill.move(to: NSPoint(x: 1.8, y: 2.8))
+            nearHill.curve(to: NSPoint(x: 16.2, y: 2.8),
+                           controlPoint1: NSPoint(x: 5.8, y: 4.8),
+                           controlPoint2: NSPoint(x: 12.0, y: 1.8))
+            nearHill.lineWidth = 1.35
+            nearHill.lineCapStyle = .round
+            nearHill.stroke()
+
+            // Rounded storybook lone tree canopy (left-center)
+            let canopy = NSBezierPath()
+            canopy.appendOval(in: NSRect(x: 3.1, y: 8.6, width: 5.6, height: 5.1))
+            canopy.appendOval(in: NSRect(x: 5.9, y: 7.8, width: 4.2, height: 4.2))
+            canopy.appendOval(in: NSRect(x: 4.8, y: 10.6, width: 4.3, height: 3.8))
+            canopy.fill()
+
+            // Tree trunk curving gently into the hill
+            let trunk = NSBezierPath()
+            trunk.move(to: NSPoint(x: 6.5, y: 8.6))
+            trunk.curve(to: NSPoint(x: 6.2, y: 4.5),
+                        controlPoint1: NSPoint(x: 6.4, y: 7.2),
+                        controlPoint2: NSPoint(x: 6.3, y: 5.8))
+            trunk.lineWidth = 1.55
+            trunk.lineCapStyle = .round
+            trunk.stroke()
+
+            // Small companion cypress spire (right)
+            let cypress = NSBezierPath()
+            cypress.move(to: NSPoint(x: 13.0, y: 11.4))
+            cypress.curve(to: NSPoint(x: 11.4, y: 5.6),
+                          controlPoint1: NSPoint(x: 11.9, y: 9.4),
+                          controlPoint2: NSPoint(x: 11.3, y: 7.2))
+            cypress.line(to: NSPoint(x: 14.6, y: 5.6))
+            cypress.curve(to: NSPoint(x: 13.0, y: 11.4),
+                          controlPoint1: NSPoint(x: 14.7, y: 7.2),
+                          controlPoint2: NSPoint(x: 14.1, y: 9.4))
+            cypress.close()
+            cypress.fill()
+
+            // Tiny drifting bird / leaf accent in upper-right sky
+            let bird = NSBezierPath()
+            bird.move(to: NSPoint(x: 11.5, y: 14.3))
+            bird.curve(to: NSPoint(x: 13.3, y: 14.4),
+                       controlPoint1: NSPoint(x: 12.1, y: 15.1),
+                       controlPoint2: NSPoint(x: 12.8, y: 14.9))
+            bird.curve(to: NSPoint(x: 15.2, y: 14.8),
+                       controlPoint1: NSPoint(x: 13.9, y: 15.2),
+                       controlPoint2: NSPoint(x: 14.6, y: 15.1))
+            bird.lineWidth = 1.15
+            bird.lineCapStyle = .round
+            bird.stroke()
+
+            return true
+        }
+        image.isTemplate = true
+        return image
     }
 
     private func setupFallbackMenu() {
@@ -160,22 +234,24 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate, WK
     }
 
     private func setupPopover() {
-        let webView = makePopoverWebView()
-        popoverWebView = webView
-
-        let viewController = MenuBarPopoverViewController(
-            webView: webView,
-            preferredSize: Self.defaultPopoverSize
-        )
-        popover.contentViewController = viewController
         popover.contentSize = Self.defaultPopoverSize
         popover.behavior = .transient
         popover.animates = true
         popover.delegate = self
+    }
 
-        // Preload lightweight menubar surface so the first click opens immediately with zero flash.
-        let url = DeskLiveBridgeContract.entryURL(for: .menubar)
-        webView.load(URLRequest(url: url))
+    private func ensurePopoverWebView() -> WKWebView {
+        if let existing = popoverWebView {
+            return existing
+        }
+        let webView = makePopoverWebView()
+        popoverWebView = webView
+        popover.contentViewController = MenuBarPopoverViewController(
+            webView: webView,
+            preferredSize: Self.defaultPopoverSize
+        )
+        webView.load(URLRequest(url: DeskLiveBridgeContract.entryURL(for: .menubar)))
+        return webView
     }
 
     private func makePopoverWebView() -> WKWebView {
@@ -227,7 +303,8 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate, WK
             return
         }
 
-        if let webView = popoverWebView, webView.url == nil {
+        let webView = ensurePopoverWebView()
+        if webView.url == nil {
             webView.load(URLRequest(url: DeskLiveBridgeContract.entryURL(for: .menubar)))
         }
 

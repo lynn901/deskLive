@@ -173,15 +173,31 @@ export function getCameraPresetForTerrain(
   return result;
 }
 
-export const TOP_DOWN_PITCH_MIN = 35;
+export const TOP_DOWN_PITCH_MIN = 15;
 export const TOP_DOWN_PITCH_MAX = 85;
 export const TOP_DOWN_PITCH_DEFAULT = 62;
 export const TOP_DOWN_YAW_MIN = 0;
 export const TOP_DOWN_YAW_MAX = 360;
 export const TOP_DOWN_YAW_DEFAULT = 0;
 export const TOP_DOWN_ZOOM_MIN = 0.65;
-export const TOP_DOWN_ZOOM_MAX = 1.65;
+export const TOP_DOWN_ZOOM_MAX = 4.0;
 export const TOP_DOWN_ZOOM_DEFAULT = 1.0;
+export const VIEWPOINT_OFFSET_MIN = -140;
+export const VIEWPOINT_OFFSET_MAX = 140;
+
+export interface ViewpointPreset {
+  id: 'center' | 'pond' | 'orchard' | 'ridge';
+  label: string;
+  x: number;
+  z: number;
+}
+
+export const VIEWPOINT_PRESETS: ReadonlyArray<ViewpointPreset> = [
+  { id: 'center', label: '林谷中心', x: 0, z: 0 },
+  { id: 'pond', label: '溪畔池塘', x: 6, z: 16 },
+  { id: 'orchard', label: '果林花坡', x: -48, z: -18 },
+  { id: 'ridge', label: '远山密林', x: 42, z: -64 },
+];
 
 export interface TopDownCameraPose {
   position: [number, number, number];
@@ -190,6 +206,27 @@ export interface TopDownCameraPose {
   yawDeg: number;
   zoom: number;
   distance: number;
+  fov: number;
+}
+
+export interface ParallelSliceBounds {
+  offsetX: number;
+  offsetY: number;
+  width: number;
+  height: number;
+}
+
+export function clampViewpointOffset(
+  x: number,
+  z: number,
+): { x: number; z: number } {
+  const safeX = Number.isFinite(x)
+    ? Math.max(VIEWPOINT_OFFSET_MIN, Math.min(VIEWPOINT_OFFSET_MAX, x))
+    : 0;
+  const safeZ = Number.isFinite(z)
+    ? Math.max(VIEWPOINT_OFFSET_MIN, Math.min(VIEWPOINT_OFFSET_MAX, z))
+    : 0;
+  return { x: safeX, z: safeZ };
 }
 
 export function clampTopDownCameraParams(
@@ -217,11 +254,11 @@ export function clampTopDownCameraParams(
 
 /**
  * Computes a spherical top-down / bird's-eye camera pose centered over the living
- * storybook woodland, pond, lone tree, and roaming animals.
+ * storybook woodland, pond, lone tree, and roaming animals, with optional custom viewpoint offset.
  *
- * - `pitchDeg` (35°..85°): elevation angle from ground plane (35° oblique overlook -> 85° near-vertical top-down).
+ * - `pitchDeg` (15°..85°): elevation angle from ground plane (15° low oblique vista -> 85° near-vertical top-down).
  * - `yawDeg` (0°..360°): horizontal azimuth orbiting around the forest center (0° looks North from +Z toward -Z).
- * - `zoom` (0.65..1.65): viewing distance multiplier (0.65 closer canopy detail, 1.0 balanced desktop view, 1.65 wide aerial view).
+ * - `zoom` (0.65..4.0): viewing distance multiplier (0.65 closer canopy detail, 1.0 balanced desktop view, 4.0 ultra-wide aerial view).
  */
 export function computeTopDownCameraPose(
   pitchDeg: number = TOP_DOWN_PITCH_DEFAULT,
@@ -229,24 +266,47 @@ export function computeTopDownCameraPose(
   zoom: number = TOP_DOWN_ZOOM_DEFAULT,
   terrain: 'valley' | 'highland' | 'plains' = 'valley',
   worldAreaScale = 1.0,
+  spanAspect = 16 / 9,
+  viewpointOffset?: { x: number; z: number },
+  sampleGroundY?: (x: number, z: number) => number,
 ): TopDownCameraPose {
   const clamped = clampTopDownCameraParams(pitchDeg, yawDeg, zoom);
   const safeArea = Number.isFinite(worldAreaScale)
     ? Math.max(1.0, Math.min(4.0, worldAreaScale))
     : 1.0;
+  const safeAspect = Number.isFinite(spanAspect) && spanAspect > 0.2 ? spanAspect : 16 / 9;
 
-  let target: [number, number, number] = [1.0, 6.2, -6.0];
+  let baseTarget: [number, number, number] = [1.0, 6.2, -6.0];
   let baseDistance = 28.5;
   if (terrain === 'highland') {
-    target = [-1.5, 9.6, -7.5];
+    baseTarget = [-1.5, 9.6, -7.5];
     baseDistance = 29.0;
   } else if (terrain === 'plains') {
-    target = [0.4, 5.8, -6.0];
+    baseTarget = [0.4, 5.8, -6.0];
     baseDistance = 28.0;
   }
 
-  const areaDistanceBoost = 1.0 + (Math.sqrt(safeArea) - 1.0) * 0.44;
-  const distance = baseDistance * areaDistanceBoost * clamped.zoom;
+  const vpClamped = clampViewpointOffset(viewpointOffset?.x ?? 0, viewpointOffset?.z ?? 0);
+  const areaOffsetScale = Math.sqrt(safeArea);
+  const targetX = baseTarget[0] + vpClamped.x * areaOffsetScale;
+  const targetZ = baseTarget[2] + vpClamped.z * areaOffsetScale;
+  let targetY = baseTarget[1];
+  if (sampleGroundY && (Math.abs(vpClamped.x) > 0.01 || Math.abs(vpClamped.z) > 0.01)) {
+    const gy = sampleGroundY(targetX, targetZ);
+    if (Number.isFinite(gy)) {
+      targetY = Math.max(2.5, gy + 1.4);
+    }
+  }
+  const target: [number, number, number] = [targetX, targetY, targetZ];
+
+  // Smoothly narrow vertical FOV and pull back slightly on ultra-wide multi-display spans (single frustum mode)
+  const spanFactor =
+    safeAspect > 2.0 ? Math.min(2.8, Math.max(1.0, safeAspect / (16 / 9))) : 1.0;
+  const fov = spanFactor > 1.0 ? Math.max(31, 45 - (spanFactor - 1.0) * 9.5) : 44;
+  const spanDistanceBoost = 1.0 + (spanFactor - 1.0) * 0.26;
+
+  const areaDistanceBoost = 1.0 + (areaOffsetScale - 1.0) * 0.44;
+  const distance = baseDistance * areaDistanceBoost * spanDistanceBoost * clamped.zoom;
 
   const pitchRad = (clamped.pitchDeg * Math.PI) / 180;
   const yawRad = (clamped.yawDeg * Math.PI) / 180;
@@ -264,6 +324,71 @@ export function computeTopDownCameraPose(
     yawDeg: clamped.yawDeg,
     zoom: clamped.zoom,
     distance,
+    fov,
+  };
+}
+
+/**
+ * Computes a parallel multi-viewpoint camera pose for one screen inside a multi-display setup.
+ * Every display shares the exact same sightline direction `(target - position)`, pitch, yaw, zoom,
+ * and native aspect ratio while translating horizontally across the forest ground plane in lockstep
+ * with its display offset—eliminating wide-angle perspective stretching across multiple monitors.
+ */
+export function computeParallelViewportCameraPose(
+  basePose: TopDownCameraPose,
+  slice: ParallelSliceBounds,
+  fullWidth: number,
+  fullHeight: number,
+  _sampleGroundY?: (x: number, z: number) => number,
+): TopDownCameraPose {
+  const safeFullW = Math.max(1, Number.isFinite(fullWidth) ? fullWidth : slice.width);
+  const safeFullH = Math.max(1, Number.isFinite(fullHeight) ? fullHeight : slice.height);
+  const safeSliceH = Math.max(1, Number.isFinite(slice.height) ? slice.height : safeFullH);
+
+  const dxPx = slice.offsetX + slice.width * 0.5 - safeFullW * 0.5;
+  const rawDyPx = slice.offsetY + slice.height * 0.5 - safeFullH * 0.5;
+  // Side-by-side monitors of different heights (e.g. MacBook + external display aligned at bottom/top)
+  // have a small vertical center offset that is purely bezel alignment, not vertical stacking.
+  // Only apply depth shift when monitors are genuinely stacked vertically.
+  const dyPx = Math.abs(rawDyPx) <= Math.min(safeSliceH, safeFullH) * 0.45 ? 0 : rawDyPx;
+
+  const halfFovRad = (basePose.fov * Math.PI) / 360;
+  // Always use the shared fullHeight so heterogenous multi-monitor setups share one world-per-pixel scale.
+  const worldPerPx = (2 * basePose.distance * Math.tan(halfFovRad)) / safeFullH;
+
+  const yawRad = (basePose.yawDeg * Math.PI) / 180;
+  const pitchRad = (basePose.pitchDeg * Math.PI) / 180;
+  const pitchSin = Math.max(0.28, Math.sin(pitchRad));
+
+  // Horizontal screen-space basis on the XZ ground plane
+  const rightX = Math.cos(yawRad);
+  const rightZ = -Math.sin(yawRad);
+  const groundDownX = Math.sin(yawRad);
+  const groundDownZ = Math.cos(yawRad);
+
+  const shiftRight = dxPx * worldPerPx;
+  const shiftDown = (dyPx * worldPerPx) / Math.max(0.55, pitchSin);
+
+  const offsetX = rightX * shiftRight + groundDownX * shiftDown;
+  const offsetZ = rightZ * shiftRight + groundDownZ * shiftDown;
+
+  // Keep camera altitude and target plane strictly identical across every parallel display
+  // so horizon lines, sky/ground split, and viewing angles match 100% across monitors.
+  const nextTargetX = basePose.target[0] + offsetX;
+  const nextTargetZ = basePose.target[2] + offsetZ;
+
+  return {
+    position: [
+      basePose.position[0] + offsetX,
+      basePose.position[1],
+      basePose.position[2] + offsetZ,
+    ],
+    target: [nextTargetX, basePose.target[1], nextTargetZ],
+    pitchDeg: basePose.pitchDeg,
+    yawDeg: basePose.yawDeg,
+    zoom: basePose.zoom,
+    distance: basePose.distance,
+    fov: basePose.fov,
   };
 }
 
@@ -1315,6 +1440,386 @@ export function computePondEffectiveExtent(seasonalExtent: number, waterDelta: n
   const deltaFactor = waterDelta >= 0 ? waterDelta * 0.92 : waterDelta * 1.65;
   return Math.max(0.50, Math.min(1.26, seasonalExtent + deltaFactor));
 }
+
+export interface WeatherSkyCloudProfile {
+  zenithColorHex: number;
+  midSkyColorHex: number;
+  horizonColorHex: number;
+  warmGlowHex: number;
+  warmGlowStrength: number;
+  /** High-altitude watercolor sky cloud coverage [0..1]. */
+  cloudCoverage: number;
+  /** High-altitude watercolor sky cloud opacity [0..1]. */
+  cloudOpacity: number;
+  cloudLightHex: number;
+  cloudShadowHex: number;
+  cloudRimHex: number;
+  /** Edge softness [0..1]: lower = crisper cumulus puffs, higher = misty stratus sheet. */
+  cloudSoftness: number;
+  cloudAltitudeScale: number;
+  cloudSpeedScale: number;
+  /** Active 3D volumetric storybook cloud puffs (0..28). */
+  activePuffCount: number;
+  puffScaleXZ: number;
+  puffScaleY: number;
+}
+
+export interface WeatherSkyCloudParams {
+  weather: WeatherType;
+  timeOfDay: TimeOfDay;
+  sunElevationDeg: number;
+  rainIntensity?: number;
+  snowIntensity?: number;
+  cloudCoverPct?: number | null;
+  moonPhase?: number;
+}
+
+/**
+ * Pure sky & cloud visual profile synchronized with live weather, real cloud cover,
+ * solar/lunar elevation, precipitation intensity, and day/night cycle.
+ */
+export function computeWeatherSkyCloudProfile(
+  params: WeatherSkyCloudParams,
+): WeatherSkyCloudProfile {
+  const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
+  const weather = params.weather;
+  const isNight = params.timeOfDay === 'night';
+  const elev = Math.max(6, Math.min(85, Number.isFinite(params.sunElevationDeg) ? params.sunElevationDeg : 48));
+  const lowSunT = isNight ? 0 : clamp01((32 - elev) / 22);
+  const rainScale = clampPrecipitationIntensity(params.rainIntensity ?? DEFAULT_PRECIPITATION_INTENSITY);
+  const snowScale = clampPrecipitationIntensity(params.snowIntensity ?? DEFAULT_PRECIPITATION_INTENSITY);
+  const rainBoost = clamp01((rainScale - 0.2) / 1.8);
+  const snowBoost = clamp01((snowScale - 0.2) / 1.8);
+  const hasRealCloud =
+    typeof params.cloudCoverPct === 'number' && Number.isFinite(params.cloudCoverPct);
+  const realCloudT = hasRealCloud ? clamp01(params.cloudCoverPct! / 100) : null;
+  const lunar = computeMoonPhaseAppearance(params.moonPhase ?? 0.5);
+
+  if (isNight) {
+    const moonLitScale = 0.55 + lunar.illumination * 0.45;
+    if (weather === 'cloudy') {
+      return {
+        zenithColorHex: 0x162232,
+        midSkyColorHex: 0x203042,
+        horizonColorHex: 0x2c3e50,
+        warmGlowHex: 0x5c738a,
+        warmGlowStrength: 0.14 * moonLitScale,
+        cloudCoverage: realCloudT !== null ? 0.58 + realCloudT * 0.28 : 0.74,
+        cloudOpacity: 0.80,
+        cloudLightHex: lerpHexColor(0x52677c, 0x7a92a8, moonLitScale),
+        cloudShadowHex: 0x1d2b3a,
+        cloudRimHex: 0x99b3cc,
+        cloudSoftness: 0.56,
+        cloudAltitudeScale: 0.92,
+        cloudSpeedScale: 1.05,
+        activePuffCount: 20,
+        puffScaleXZ: 1.04,
+        puffScaleY: 0.84,
+      };
+    }
+    if (weather === 'rain') {
+      return {
+        zenithColorHex: 0x101a26,
+        midSkyColorHex: 0x192836,
+        horizonColorHex: 0x223442,
+        warmGlowHex: 0x455a6e,
+        warmGlowStrength: 0.06,
+        cloudCoverage: 0.86 + rainBoost * 0.11,
+        cloudOpacity: 0.88 + rainBoost * 0.08,
+        cloudLightHex: lerpHexColor(0x4b5f70, 0x3b4d5c, rainBoost),
+        cloudShadowHex: 0x14202b,
+        cloudRimHex: 0x6f8799,
+        cloudSoftness: 0.66,
+        cloudAltitudeScale: 0.80,
+        cloudSpeedScale: 1.38 + rainBoost * 0.35,
+        activePuffCount: 28,
+        puffScaleXZ: 1.14,
+        puffScaleY: 0.92,
+      };
+    }
+    if (weather === 'snow') {
+      return {
+        zenithColorHex: 0x19283d,
+        midSkyColorHex: 0x253952,
+        horizonColorHex: 0x354b64,
+        warmGlowHex: 0x7896b3,
+        warmGlowStrength: 0.20 * moonLitScale,
+        cloudCoverage: 0.76 + snowBoost * 0.14,
+        cloudOpacity: 0.78 + snowBoost * 0.10,
+        cloudLightHex: lerpHexColor(0x7c97b0, 0xa2b8cc, moonLitScale),
+        cloudShadowHex: 0x2d4158,
+        cloudRimHex: 0xc2d5e8,
+        cloudSoftness: 0.74,
+        cloudAltitudeScale: 0.86,
+        cloudSpeedScale: 0.88,
+        activePuffCount: 24,
+        puffScaleXZ: 1.08,
+        puffScaleY: 0.82,
+      };
+    }
+    if (weather === 'fog') {
+      return {
+        zenithColorHex: 0x1c2e3d,
+        midSkyColorHex: 0x273e4d,
+        horizonColorHex: 0x344d5b,
+        warmGlowHex: 0x6b8996,
+        warmGlowStrength: 0.22 * moonLitScale,
+        cloudCoverage: 0.56,
+        cloudOpacity: 0.58,
+        cloudLightHex: 0x6d8998,
+        cloudShadowHex: 0x273c48,
+        cloudRimHex: 0x9ab8c4,
+        cloudSoftness: 0.86,
+        cloudAltitudeScale: 0.78,
+        cloudSpeedScale: 0.55,
+        activePuffCount: 14,
+        puffScaleXZ: 1.16,
+        puffScaleY: 0.58,
+      };
+    }
+    // Clear starry night ('sunny')
+    return {
+      zenithColorHex: 0x0f1b2f,
+      midSkyColorHex: 0x182b44,
+      horizonColorHex: 0x253a54,
+      warmGlowHex: 0x6f8fb5,
+      warmGlowStrength: 0.26 * moonLitScale,
+      cloudCoverage: realCloudT !== null ? 0.14 + realCloudT * 0.22 : 0.20,
+      cloudOpacity: 0.44 + lunar.illumination * 0.16,
+      cloudLightHex: lerpHexColor(0x5d7899, 0x94b0cf, moonLitScale),
+      cloudShadowHex: 0x1b2b42,
+      cloudRimHex: 0xc2d8f0,
+      cloudSoftness: 0.52,
+      cloudAltitudeScale: 1.05,
+      cloudSpeedScale: 0.85,
+      activePuffCount: 7,
+      puffScaleXZ: 0.88,
+      puffScaleY: 0.76,
+    };
+  }
+
+  // Daytime sky & cloud profiles
+  if (weather === 'cloudy') {
+    const coverage = realCloudT !== null ? Math.max(0.66, 0.52 + realCloudT * 0.36) : 0.76;
+    return {
+      zenithColorHex: lerpHexColor(0x9fb2ba, 0xb8c3c2, lowSunT * 0.35),
+      midSkyColorHex: lerpHexColor(0xbac8cc, 0xd4d2c6, lowSunT * 0.35),
+      horizonColorHex: lerpHexColor(0xcdd7d4, 0xdfd8c9, lowSunT * 0.35),
+      warmGlowHex: 0xe6d4b5,
+      warmGlowStrength: 0.14 + lowSunT * 0.18,
+      cloudCoverage: coverage,
+      cloudOpacity: 0.86,
+      cloudLightHex: lerpHexColor(0xe6eeef, 0xf2e4cf, lowSunT * 0.4),
+      cloudShadowHex: 0x8296a3,
+      cloudRimHex: 0xf4f7f5,
+      cloudSoftness: 0.58,
+      cloudAltitudeScale: 0.92,
+      cloudSpeedScale: 1.05,
+      activePuffCount: 22,
+      puffScaleXZ: 1.06,
+      puffScaleY: 0.86,
+    };
+  }
+
+  if (weather === 'rain') {
+    const coverage = Math.min(0.96, 0.84 + rainBoost * 0.12);
+    return {
+      zenithColorHex: lerpHexColor(0x7c909c, 0x627582, rainBoost),
+      midSkyColorHex: lerpHexColor(0x97aab2, 0x7e9199, rainBoost),
+      horizonColorHex: lerpHexColor(0xb2c3c6, 0x99abae, rainBoost),
+      warmGlowHex: 0xaec0c2,
+      warmGlowStrength: 0.06,
+      cloudCoverage: coverage,
+      cloudOpacity: Math.min(0.96, 0.90 + rainBoost * 0.06),
+      cloudLightHex: lerpHexColor(0xc1cfd5, 0xa2b1b9, rainBoost),
+      cloudShadowHex: lerpHexColor(0x5d7280, 0x455866, rainBoost),
+      cloudRimHex: 0xd3e0e3,
+      cloudSoftness: 0.68,
+      cloudAltitudeScale: 0.78,
+      cloudSpeedScale: 1.42 + rainBoost * 0.38,
+      activePuffCount: 28,
+      puffScaleXZ: 1.16,
+      puffScaleY: 0.94,
+    };
+  }
+
+  if (weather === 'snow') {
+    const coverage = Math.min(0.90, 0.76 + snowBoost * 0.14);
+    return {
+      zenithColorHex: lerpHexColor(0xb8ccd9, 0xa8bccb, snowBoost * 0.4),
+      midSkyColorHex: 0xd1dfe7,
+      horizonColorHex: 0xe3ebef,
+      warmGlowHex: 0xf4f8fb,
+      warmGlowStrength: 0.18,
+      cloudCoverage: coverage,
+      cloudOpacity: 0.82 + snowBoost * 0.08,
+      cloudLightHex: 0xf6fafd,
+      cloudShadowHex: 0x9ab0c2,
+      cloudRimHex: 0xffffff,
+      cloudSoftness: 0.74,
+      cloudAltitudeScale: 0.86,
+      cloudSpeedScale: 0.85,
+      activePuffCount: 24,
+      puffScaleXZ: 1.10,
+      puffScaleY: 0.82,
+    };
+  }
+
+  if (weather === 'fog') {
+    return {
+      zenithColorHex: 0xc9d7d4,
+      midSkyColorHex: 0xdde5dc,
+      horizonColorHex: 0xe8ecdf,
+      warmGlowHex: 0xf7f1dc,
+      warmGlowStrength: 0.28 + lowSunT * 0.18,
+      cloudCoverage: 0.56,
+      cloudOpacity: 0.62,
+      cloudLightHex: 0xf7f6ec,
+      cloudShadowHex: 0xc1d0ca,
+      cloudRimHex: 0xfffcf0,
+      cloudSoftness: 0.88,
+      cloudAltitudeScale: 0.78,
+      cloudSpeedScale: 0.52,
+      activePuffCount: 15,
+      puffScaleXZ: 1.18,
+      puffScaleY: 0.58,
+    };
+  }
+
+  // Sunny clear storybook sky (sensitive to real Open-Meteo cloudCoverPct & golden-hour sun angle)
+  const sunnyCoverage = realCloudT !== null ? 0.18 + realCloudT * 0.34 : 0.30;
+  const sunnyPuffs = realCloudT !== null ? Math.round(7 + realCloudT * 9) : 11;
+  return {
+    zenithColorHex: lerpHexColor(0x63a6d6, 0x6f8fb8, lowSunT),
+    midSkyColorHex: lerpHexColor(0x9ecbe4, 0xd8b99e, lowSunT * 0.78),
+    horizonColorHex: lerpHexColor(0xe6f0e6, 0xf7d7ab, lowSunT),
+    warmGlowHex: lerpHexColor(0xfff4d4, 0xffbe7b, lowSunT),
+    warmGlowStrength: 0.26 + lowSunT * 0.68,
+    cloudCoverage: sunnyCoverage,
+    cloudOpacity: lerpHexColor(0, 100, 0.72 + (realCloudT ?? 0.3) * 0.14) / 100,
+    cloudLightHex: lerpHexColor(0xfffdf6, 0xffe4bf, lowSunT * 0.82),
+    cloudShadowHex: lerpHexColor(0xb6cfe0, 0xc9a99d, lowSunT * 0.65),
+    cloudRimHex: lerpHexColor(0xfffaf0, 0xffd79e, lowSunT * 0.8),
+    cloudSoftness: 0.44,
+    cloudAltitudeScale: 1.05,
+    cloudSpeedScale: 1.0,
+    activePuffCount: Math.max(6, Math.min(18, sunnyPuffs)),
+    puffScaleXZ: 0.90,
+    puffScaleY: 0.84,
+  };
+}
+
+export interface UnifiedHorizonMistPalette {
+  /** Base horizon color shared by sky dome, horizon skirt, distant forest belt & clouds. */
+  horizonBaseHex: number;
+  /** Ambient (non-sun-axis) horizon mist color applied to THREE.Fog so terrain & trees match the sky seam exactly. */
+  ambientFogHex: number;
+}
+
+/**
+ * Unifies the sky dome horizon color and scene fog color so distant forests,
+ * wooded horizon ridges, and the sky dome share one exact sRGB/linear mist anchor
+ * with zero color step across all weathers and day/night phases.
+ */
+export function computeUnifiedHorizonMistHex(
+  atmo: Pick<WeatherAtmosphere, 'fogHex' | 'timeOfDay'>,
+  skyCloud: Pick<WeatherSkyCloudProfile, 'horizonColorHex' | 'warmGlowHex' | 'warmGlowStrength'>,
+): UnifiedHorizonMistPalette {
+  const isNight = atmo.timeOfDay === 'night';
+  const atmoBlend = isNight ? 0.10 : 0.16;
+  const horizonBaseHex = lerpHexColor(skyCloud.horizonColorHex, atmo.fogHex, atmoBlend);
+  const ambientWarmFactor = Math.max(
+    0,
+    Math.min(0.20, 0.16 * Math.max(0, skyCloud.warmGlowStrength) * 0.48),
+  );
+  const ambientFogHex = lerpHexColor(horizonBaseHex, skyCloud.warmGlowHex, ambientWarmFactor);
+  return {
+    horizonBaseHex,
+    ambientFogHex,
+  };
+}
+
+export interface HorizonFogRangeParams {
+  weather: WeatherType;
+  baseFogNear: number;
+  baseFogFar: number;
+  fogNearScale: number;
+  fogFarScale: number;
+  rainIntensity: number;
+  snowIntensity: number;
+  cameraDistance: number;
+  cameraPitchDeg: number;
+  skyRadius: number;
+}
+
+/**
+ * Computes pitch-aware, weather-aware, and world-scale-aware atmospheric fog bounds.
+ * - Keeps steep top-down desktop views crisp (near ground unaffected by fog).
+ * - Gives low oblique horizon views a deep, multi-layered aerial perspective transition
+ *   across the outer forest, distant canopy belt, and wooded horizon hills before melting
+ *   100% into the sky mist well inside the horizon skirt outer radius.
+ */
+export function computeHorizonFogRange(
+  params: HorizonFogRangeParams,
+): { fogNear: number; fogFar: number } {
+  const safeDist = Number.isFinite(params.cameraDistance)
+    ? Math.max(4, params.cameraDistance)
+    : 28.5;
+  const safePitch = Number.isFinite(params.cameraPitchDeg)
+    ? Math.max(10, Math.min(89, params.cameraPitchDeg))
+    : 58;
+  const safeSkyRadius = Number.isFinite(params.skyRadius)
+    ? Math.max(300, params.skyRadius)
+    : 1280;
+
+  const rainDelta =
+    params.weather === 'rain' ? clampPrecipitationIntensity(params.rainIntensity) - 1.0 : 0;
+  const snowDelta =
+    params.weather === 'snow' ? clampPrecipitationIntensity(params.snowIntensity) - 1.0 : 0;
+  const effNearScale = Math.max(
+    0.45,
+    (1 - rainDelta * 0.13 - snowDelta * 0.15) * Math.max(0.5, params.fogNearScale),
+  );
+  const effFarScale = Math.max(
+    0.45,
+    (1 - rainDelta * 0.18 - snowDelta * 0.20) * Math.max(0.5, params.fogFarScale),
+  );
+
+  // 0 at low oblique 15deg horizon view -> 1 at steep top-down >= 65deg
+  const pitchT = Math.max(0, Math.min(1, (safePitch - 15) / 50));
+  const minCamNear = Math.max(20, safeDist * (0.94 + pitchT * 0.26));
+  const weatherNear = params.baseFogNear * effNearScale;
+  const fogNear = Math.max(14, Math.max(minCamNear, weatherNear));
+
+  // Clearer weathers open a deeper layered aerial perspective span so distant treeline belts read gracefully
+  const vistaStretch =
+    params.weather === 'sunny'
+      ? 1.52
+      : params.weather === 'cloudy'
+        ? 1.38
+        : params.weather === 'snow'
+          ? 1.24
+          : params.weather === 'rain'
+            ? 1.18
+            : 1.08;
+  const weatherFar = params.baseFogFar * effFarScale * vistaStretch;
+
+  const skirtOuterRadius = Math.round(safeSkyRadius * 0.93);
+  const skirtFadeCeiling = Math.round(skirtOuterRadius * (0.58 + pitchT * 0.18));
+  const minDepthSpan = params.weather === 'fog' ? 76 : params.weather === 'rain' ? 118 : 185;
+  const desiredFogFar = Math.max(
+    fogNear + minDepthSpan,
+    weatherFar,
+    safeDist * (2.25 + (1 - pitchT) * 0.45) + (params.weather === 'fog' ? 68 : 135),
+  );
+  const fogFar = Math.max(fogNear + 48, Math.min(skirtFadeCeiling, desiredFogFar));
+
+  return {
+    fogNear: Math.round(fogNear * 10) / 10,
+    fogFar: Math.round(fogFar * 10) / 10,
+  };
+}
+
 
 
 

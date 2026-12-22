@@ -34,6 +34,10 @@ export interface DesktopObstaclesPayload {
   updatedAt: number;
   hasAccessibilityPermission: boolean;
   obstacles: DesktopObstacleRect[];
+  /** Obstacles across all connected displays normalized to the unified desktop span `[0..1]`. */
+  globalObstacles?: DesktopObstacleRect[];
+  /** Per-display normalized obstacles keyed by `screenKey` for parallel multi-viewpoint avoidance. */
+  obstaclesByScreen?: Record<string, DesktopObstacleRect[]>;
 }
 
 export interface SafeCompositionZone {
@@ -782,6 +786,8 @@ export interface WorldObstacleFootprint {
   margin: number;
   /** Conservative enclosing circle radius = max(radiusX, radiusZ) + margin. */
   boundingRadius: number;
+  /** Optional clockwise ground-projected quadrilateral [TL, TR, BR, BL] for rotated cameras. */
+  quad?: Array<{ x: number; z: number }>;
 }
 
 export type ScreenUvToGroundRayProjector = (
@@ -819,9 +825,9 @@ export interface FootprintProjectionOptions {
 }
 
 function getWorldFootprintMargin(kind: DesktopObstacleKind): number {
-  if (kind === 'widget' || kind === 'window') return 1.45;
-  if (kind === 'dock') return 0.9;
-  return 1.15;
+  if (kind === 'widget' || kind === 'window') return 0.85;
+  if (kind === 'dock') return 0.55;
+  return 0.62;
 }
 
 /**
@@ -879,6 +885,7 @@ export function projectDesktopObstaclesToWorldFootprints(
     let minZ = centerHit.z;
     let maxZ = centerHit.z;
     let validCorners = 0;
+    const quadHits: Array<{ x: number; z: number }> = [];
 
     for (let c = 0; c < cornerCoords.length; c++) {
       const hit = projectUvToGround(cornerCoords[c][0], cornerCoords[c][1]);
@@ -894,6 +901,7 @@ export function projectDesktopObstaclesToWorldFootprints(
       if (hit.x > maxX) maxX = hit.x;
       if (hit.z < minZ) minZ = hit.z;
       if (hit.z > maxZ) maxZ = hit.z;
+      quadHits.push({ x: hit.x, z: hit.z });
       validCorners++;
     }
 
@@ -907,6 +915,12 @@ export function projectDesktopObstaclesToWorldFootprints(
     const margin = getWorldFootprintMargin(obs.kind);
     const boundingRadius = Math.max(radiusX, radiusZ) + margin;
 
+    // Reorder corner hits from [TL, TR, BL, BR] into clockwise [TL, TR, BR, BL]
+    const quad =
+      quadHits.length === 4
+        ? [quadHits[0], quadHits[1], quadHits[3], quadHits[2]]
+        : undefined;
+
     footprints.push({
       id: obs.id,
       kind: obs.kind,
@@ -917,6 +931,7 @@ export function projectDesktopObstaclesToWorldFootprints(
       radiusZ,
       margin,
       boundingRadius,
+      quad,
     });
   }
 
@@ -1079,6 +1094,70 @@ export function computeTreeAvoidanceTransform(
   };
 }
 
+function pointToSegmentDistSq(
+  px: number,
+  pz: number,
+  ax: number,
+  az: number,
+  bx: number,
+  bz: number,
+): number {
+  const vx = bx - ax;
+  const vz = bz - az;
+  const lenSq = vx * vx + vz * vz;
+  if (lenSq <= 1e-8) {
+    const dx = px - ax;
+    const dz = pz - az;
+    return dx * dx + dz * dz;
+  }
+  const t = clamp(((px - ax) * vx + (pz - az) * vz) / lenSq, 0, 1);
+  const dx = px - (ax + vx * t);
+  const dz = pz - (az + vz * t);
+  return dx * dx + dz * dz;
+}
+
+function pointInConvexQuad(
+  px: number,
+  pz: number,
+  quad: ReadonlyArray<{ x: number; z: number }>,
+): boolean {
+  let pos = 0;
+  let neg = 0;
+  for (let i = 0; i < 4; i++) {
+    const a = quad[i];
+    const b = quad[(i + 1) % 4];
+    const cross = (b.x - a.x) * (pz - a.z) - (b.z - a.z) * (px - a.x);
+    if (cross > 1e-6) pos++;
+    else if (cross < -1e-6) neg++;
+    if (pos > 0 && neg > 0) return false;
+  }
+  return true;
+}
+
+function footprintNormalizedDist(
+  x: number,
+  z: number,
+  fp: WorldObstacleFootprint,
+  extraMargin: number,
+): number {
+  if (fp.quad && fp.quad.length === 4) {
+    const margin = Math.max(0.25, fp.margin + extraMargin);
+    let minEdgeDistSq = Infinity;
+    for (let i = 0; i < 4; i++) {
+      const a = fp.quad[i];
+      const b = fp.quad[(i + 1) % 4];
+      const dSq = pointToSegmentDistSq(x, z, a.x, a.z, b.x, b.z);
+      if (dSq < minEdgeDistSq) minEdgeDistSq = dSq;
+    }
+    const edgeDist = Math.sqrt(minEdgeDistSq);
+    if (pointInConvexQuad(x, z, fp.quad)) {
+      return Math.max(0.05, 0.85 - Math.min(0.8, edgeDist / (margin * 2.5)));
+    }
+    return 1.0 + (edgeDist - margin) / margin;
+  }
+  return footprintEllipticalNormDist(x, z, fp, extraMargin);
+}
+
 /**
  * Evaluates whether a world-space point `(x, z)` is clear of all projected desktop icon
  * and widget footprints.
@@ -1112,7 +1191,7 @@ export function evaluateWorldPointIconClearance(
 
   for (let i = 0; i < footprints.length; i++) {
     const fp = footprints[i];
-    const norm = footprintEllipticalNormDist(x, z, fp, safeMargin);
+    const norm = footprintNormalizedDist(x, z, fp, safeMargin);
     if (norm < minNorm) {
       minNorm = norm;
       if (norm < 1.0) {
@@ -1127,6 +1206,264 @@ export function evaluateWorldPointIconClearance(
     insideFootprint: inside,
     minNormalizedDist: minNorm,
     blockingFootprintId: inside ? blockingId : null,
+  };
+}
+
+// ============================================================================
+// Exact Screen-Space 3D Tree Canopy Avoidance (eliminates oblique pitch parallax)
+// ============================================================================
+
+export interface ScreenSpaceTreeAvoidanceInput {
+  baseX: number;
+  baseY: number;
+  baseZ: number;
+  treeHeight: number;
+  canopyRadius: number;
+  obstacles: ReadonlyArray<DesktopObstacleRect>;
+  projectWorldToUv: (
+    x: number,
+    y: number,
+    z: number,
+  ) => { u: number; v: number; inFront: boolean };
+  unprojectUvToGround: ScreenUvToGroundRayProjector;
+  groundHeightAt: (x: number, z: number) => number;
+  isBlockedGround?: (x: number, z: number) => boolean;
+  maxPushDistance?: number;
+}
+
+interface ScreenBox {
+  u0: number;
+  v0: number;
+  u1: number;
+  v1: number;
+}
+
+function screenBoxOverlapArea(a: ScreenBox, b: ScreenBox): number {
+  const ox = Math.min(a.u1, b.u1) - Math.max(a.u0, b.u0);
+  const oy = Math.min(a.v1, b.v1) - Math.max(a.v0, b.v0);
+  if (ox <= 0 || oy <= 0) return 0;
+  return ox * oy;
+}
+
+function screenBoxOverlaps(a: ScreenBox, b: ScreenBox): boolean {
+  return a.u0 < b.u1 && a.u1 > b.u0 && a.v0 < b.v1 && a.v1 > b.v0;
+}
+
+/**
+ * Projects a tree's key 3D silhouette points (root, trunk midpoint, canopy center/rims, crown apex)
+ * into screen UV space and resolves avoidance directly against desktop icon/widget rectangles.
+ * This eliminates height parallax on oblique top-down cameras where a tall tree's canopy covers
+ * a desktop icon even when its trunk root sits outside the icon's ground footprint.
+ */
+export function computeScreenSpaceTreeAvoidance(
+  input: ScreenSpaceTreeAvoidanceInput,
+): TreeAvoidanceTransform {
+  const {
+    baseX,
+    baseY,
+    baseZ,
+    treeHeight,
+    canopyRadius,
+    obstacles,
+    projectWorldToUv,
+    unprojectUvToGround,
+    groundHeightAt,
+    isBlockedGround,
+  } = input;
+
+  if (
+    !Number.isFinite(baseX) ||
+    !Number.isFinite(baseY) ||
+    !Number.isFinite(baseZ) ||
+    obstacles.length === 0
+  ) {
+    return { offsetX: 0, offsetZ: 0, scaleFactor: 1, affected: false, hidden: false };
+  }
+
+  const safeH = Number.isFinite(treeHeight) ? Math.max(0.5, treeHeight) : 3.2;
+  const safeR = Number.isFinite(canopyRadius) ? Math.max(0.3, canopyRadius) : 0.9;
+  const maxPushDistance =
+    typeof input.maxPushDistance === 'number' && Number.isFinite(input.maxPushDistance)
+      ? Math.max(1.5, input.maxPushDistance)
+      : Math.max(5.5, safeR * 4.2);
+
+  // Keep only desktop content obstacles (file, folder, widget, window) with subtle breathing margins
+  const boxes: ScreenBox[] = [];
+  for (let i = 0; i < obstacles.length; i++) {
+    const obs = obstacles[i];
+    if (obs.kind === 'menubar' || obs.kind === 'dock') continue;
+    if (
+      !Number.isFinite(obs.x) ||
+      !Number.isFinite(obs.y) ||
+      !Number.isFinite(obs.width) ||
+      !Number.isFinite(obs.height) ||
+      obs.width <= 0.002 ||
+      obs.height <= 0.002
+    ) {
+      continue;
+    }
+    const padU = obs.kind === 'widget' || obs.kind === 'window' ? 0.008 : 0.005;
+    const padV = obs.kind === 'widget' || obs.kind === 'window' ? 0.010 : 0.007;
+    boxes.push({
+      u0: clamp(obs.x - padU, 0, 1),
+      v0: clamp(obs.y - padV, 0, 1),
+      u1: clamp(obs.x + obs.width + padU, 0, 1),
+      v1: clamp(obs.y + obs.height + padV, 0, 1),
+    });
+  }
+
+  if (boxes.length === 0) {
+    return { offsetX: 0, offsetZ: 0, scaleFactor: 1, affected: false, hidden: false };
+  }
+
+  const computeTreeScreenBox = (
+    x: number,
+    y: number,
+    z: number,
+  ): { box: ScreenBox; rootU: number; rootV: number } | null => {
+    const rootProj = projectWorldToUv(x, y, z);
+    const samplePoints: Array<[number, number, number]> = [
+      [x, y, z],
+      [x, y + safeH * 0.48, z],
+      [x, y + safeH * 0.72, z],
+      [x + safeR, y + safeH * 0.65, z],
+      [x - safeR, y + safeH * 0.65, z],
+      [x, y + safeH * 0.65, z + safeR],
+      [x, y + safeH * 0.65, z - safeR],
+      [x, y + safeH * 0.96, z],
+    ];
+
+    let u0 = Infinity;
+    let v0 = Infinity;
+    let u1 = -Infinity;
+    let v1 = -Infinity;
+    let count = 0;
+
+    for (let i = 0; i < samplePoints.length; i++) {
+      const [px, py, pz] = samplePoints[i];
+      const p = i === 0 ? rootProj : projectWorldToUv(px, py, pz);
+      if (!p.inFront || !Number.isFinite(p.u) || !Number.isFinite(p.v)) continue;
+      if (p.u < u0) u0 = p.u;
+      if (p.v < v0) v0 = p.v;
+      if (p.u > u1) u1 = p.u;
+      if (p.v > v1) v1 = p.v;
+      count++;
+    }
+
+    if (count === 0 || !rootProj.inFront) return null;
+    return {
+      box: { u0, v0, u1, v1 },
+      rootU: rootProj.u,
+      rootV: rootProj.v,
+    };
+  };
+
+  const baseInfo = computeTreeScreenBox(baseX, baseY, baseZ);
+  if (!baseInfo) {
+    return { offsetX: 0, offsetZ: 0, scaleFactor: 1, affected: false, hidden: false };
+  }
+
+  let primaryBox: ScreenBox | null = null;
+  let maxOverlap = 0;
+  for (let i = 0; i < boxes.length; i++) {
+    const area = screenBoxOverlapArea(baseInfo.box, boxes[i]);
+    if (area > maxOverlap) {
+      maxOverlap = area;
+      primaryBox = boxes[i];
+    }
+  }
+
+  if (!primaryBox || maxOverlap <= 0) {
+    return { offsetX: 0, offsetZ: 0, scaleFactor: 1, affected: false, hidden: false };
+  }
+
+  const treeArea = Math.max(
+    1e-6,
+    (baseInfo.box.u1 - baseInfo.box.u0) * (baseInfo.box.v1 - baseInfo.box.v0),
+  );
+  const overlapRatio = maxOverlap / treeArea;
+
+  // Escape shifts needed for the entire tree screen bounding box to clear `primaryBox`
+  const padStep = 0.004;
+  const shiftLeft = primaryBox.u0 - baseInfo.box.u1 - padStep;
+  const shiftRight = primaryBox.u1 - baseInfo.box.u0 + padStep;
+  const shiftUp = primaryBox.v0 - baseInfo.box.v1 - padStep;
+  const shiftDown = primaryBox.v1 - baseInfo.box.v0 + padStep;
+
+  const candidateShifts: Array<[number, number]> = [
+    [shiftLeft, 0],
+    [shiftRight, 0],
+    [0, shiftUp],
+    [0, shiftDown],
+    [shiftLeft, shiftUp],
+    [shiftRight, shiftUp],
+    [shiftLeft, shiftDown],
+    [shiftRight, shiftDown],
+  ];
+
+  let bestCandX = 0;
+  let bestCandZ = 0;
+  let bestPushDist = Infinity;
+  let foundPush = false;
+
+  for (let i = 0; i < candidateShifts.length; i++) {
+    const [du, dv] = candidateShifts[i];
+    const targetU = baseInfo.rootU + du;
+    const targetV = baseInfo.rootV + dv;
+    if (targetU < -0.08 || targetU > 1.08 || targetV < -0.08 || targetV > 1.08) continue;
+
+    const hit = unprojectUvToGround(targetU, targetV);
+    if (!hit || !Number.isFinite(hit.x) || !Number.isFinite(hit.z)) continue;
+
+    const pushDist = Math.hypot(hit.x - baseX, hit.z - baseZ);
+    if (pushDist > maxPushDistance || pushDist >= bestPushDist) continue;
+    if (isBlockedGround && isBlockedGround(hit.x, hit.z)) continue;
+
+    const candY = groundHeightAt(hit.x, hit.z);
+    const candInfo = computeTreeScreenBox(hit.x, candY, hit.z);
+    if (!candInfo) continue;
+
+    let overlapsAny = false;
+    for (let j = 0; j < boxes.length; j++) {
+      if (screenBoxOverlaps(candInfo.box, boxes[j])) {
+        overlapsAny = true;
+        break;
+      }
+    }
+    if (!overlapsAny) {
+      bestCandX = hit.x;
+      bestCandZ = hit.z;
+      bestPushDist = pushDist;
+      foundPush = true;
+    }
+  }
+
+  if (foundPush) {
+    return {
+      offsetX: bestCandX - baseX,
+      offsetZ: bestCandZ - baseZ,
+      scaleFactor: 1,
+      affected: true,
+      hidden: false,
+    };
+  }
+
+  if (overlapRatio < 0.18) {
+    return {
+      offsetX: 0,
+      offsetZ: 0,
+      scaleFactor: 0.35,
+      affected: true,
+      hidden: false,
+    };
+  }
+
+  return {
+    offsetX: 0,
+    offsetZ: 0,
+    scaleFactor: 0,
+    affected: true,
+    hidden: true,
   };
 }
 

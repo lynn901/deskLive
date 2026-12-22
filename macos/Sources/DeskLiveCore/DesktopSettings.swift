@@ -1,9 +1,21 @@
 import Foundation
 
+public enum DeskLiveCameraViewMode: String, Codable, Equatable, Sendable, CaseIterable {
+    case parallel
+    case single
+}
+
+public enum DeskLivePowerProfile: String, Codable, Equatable, Sendable, CaseIterable {
+    case balanced
+    case eco
+    case ultraEco
+}
+
 public enum DesktopSettingsLimits {
-    public static let cameraPitchDeg: ClosedRange<Double> = 35.0...85.0
+    public static let cameraPitchDeg: ClosedRange<Double> = 15.0...85.0
     public static let cameraYawDeg: ClosedRange<Double> = 0.0...360.0
-    public static let cameraZoom: ClosedRange<Double> = 0.65...1.65
+    public static let cameraZoom: ClosedRange<Double> = 0.65...4.0
+    public static let viewpointOffset: ClosedRange<Double> = -140.0...140.0
     public static let worldAreaScale: ClosedRange<Double> = 1.0...4.0
     public static let audioVolume: ClosedRange<Double> = 0.0...1.0
 }
@@ -12,9 +24,13 @@ public struct DesktopSettingsPayload: Codable, Equatable, Sendable {
     public var cameraPitchDeg: Double
     public var cameraYawDeg: Double
     public var cameraZoom: Double
+    public var cameraViewMode: DeskLiveCameraViewMode
+    public var viewpointX: Double
+    public var viewpointZ: Double
     public var terrainPreset: DeskLiveTerrainPreset
     public var autoTerrainPreset: Bool
     public var worldAreaScale: Double
+    public var powerProfile: DeskLivePowerProfile
     public var avoidanceEnabled: Bool
     public var debugOverlay: Bool
     public var audioEnabled: Bool
@@ -24,9 +40,13 @@ public struct DesktopSettingsPayload: Codable, Equatable, Sendable {
         cameraPitchDeg: 62.0,
         cameraYawDeg: 0.0,
         cameraZoom: 1.0,
+        cameraViewMode: .parallel,
+        viewpointX: 0.0,
+        viewpointZ: 0.0,
         terrainPreset: .valley,
         autoTerrainPreset: true,
         worldAreaScale: 1.0,
+        powerProfile: .balanced,
         avoidanceEnabled: true,
         debugOverlay: false,
         audioEnabled: false,
@@ -37,9 +57,13 @@ public struct DesktopSettingsPayload: Codable, Equatable, Sendable {
         cameraPitchDeg: Double = 62.0,
         cameraYawDeg: Double = 0.0,
         cameraZoom: Double = 1.0,
+        cameraViewMode: DeskLiveCameraViewMode = .parallel,
+        viewpointX: Double = 0.0,
+        viewpointZ: Double = 0.0,
         terrainPreset: DeskLiveTerrainPreset = .valley,
         autoTerrainPreset: Bool = true,
         worldAreaScale: Double = 1.0,
+        powerProfile: DeskLivePowerProfile = .balanced,
         avoidanceEnabled: Bool = true,
         debugOverlay: Bool = false,
         audioEnabled: Bool = false,
@@ -48,9 +72,13 @@ public struct DesktopSettingsPayload: Codable, Equatable, Sendable {
         self.cameraPitchDeg = Self.clamp(cameraPitchDeg, to: DesktopSettingsLimits.cameraPitchDeg, fallback: 62.0)
         self.cameraYawDeg = Self.clamp(cameraYawDeg, to: DesktopSettingsLimits.cameraYawDeg, fallback: 0.0)
         self.cameraZoom = Self.clamp(cameraZoom, to: DesktopSettingsLimits.cameraZoom, fallback: 1.0)
+        self.cameraViewMode = cameraViewMode
+        self.viewpointX = Self.clamp(viewpointX, to: DesktopSettingsLimits.viewpointOffset, fallback: 0.0)
+        self.viewpointZ = Self.clamp(viewpointZ, to: DesktopSettingsLimits.viewpointOffset, fallback: 0.0)
         self.terrainPreset = terrainPreset
         self.autoTerrainPreset = autoTerrainPreset
         self.worldAreaScale = Self.clamp(worldAreaScale, to: DesktopSettingsLimits.worldAreaScale, fallback: 1.0)
+        self.powerProfile = powerProfile
         self.avoidanceEnabled = avoidanceEnabled
         self.debugOverlay = debugOverlay
         self.audioEnabled = audioEnabled
@@ -64,9 +92,13 @@ public struct DesktopSettingsPayload: Codable, Equatable, Sendable {
         let pitch = (try? container.decodeIfPresent(Double.self, forKey: .cameraPitchDeg)) ?? defaults.cameraPitchDeg
         let yaw = (try? container.decodeIfPresent(Double.self, forKey: .cameraYawDeg)) ?? defaults.cameraYawDeg
         let zoom = (try? container.decodeIfPresent(Double.self, forKey: .cameraZoom)) ?? defaults.cameraZoom
+        let viewMode = (try? container.decodeIfPresent(DeskLiveCameraViewMode.self, forKey: .cameraViewMode)) ?? defaults.cameraViewMode
+        let vpX = (try? container.decodeIfPresent(Double.self, forKey: .viewpointX)) ?? defaults.viewpointX
+        let vpZ = (try? container.decodeIfPresent(Double.self, forKey: .viewpointZ)) ?? defaults.viewpointZ
         let terrain = (try? container.decodeIfPresent(DeskLiveTerrainPreset.self, forKey: .terrainPreset)) ?? defaults.terrainPreset
         let autoTerrain = (try? container.decodeIfPresent(Bool.self, forKey: .autoTerrainPreset)) ?? defaults.autoTerrainPreset
         let areaScale = (try? container.decodeIfPresent(Double.self, forKey: .worldAreaScale)) ?? defaults.worldAreaScale
+        let power = (try? container.decodeIfPresent(DeskLivePowerProfile.self, forKey: .powerProfile)) ?? defaults.powerProfile
         let avoidance = (try? container.decodeIfPresent(Bool.self, forKey: .avoidanceEnabled)) ?? defaults.avoidanceEnabled
         let debug = (try? container.decodeIfPresent(Bool.self, forKey: .debugOverlay)) ?? defaults.debugOverlay
         let audio = (try? container.decodeIfPresent(Bool.self, forKey: .audioEnabled)) ?? defaults.audioEnabled
@@ -76,9 +108,13 @@ public struct DesktopSettingsPayload: Codable, Equatable, Sendable {
             cameraPitchDeg: pitch,
             cameraYawDeg: yaw,
             cameraZoom: zoom,
+            cameraViewMode: viewMode,
+            viewpointX: vpX,
+            viewpointZ: vpZ,
             terrainPreset: terrain,
             autoTerrainPreset: autoTerrain,
             worldAreaScale: areaScale,
+            powerProfile: power,
             avoidanceEnabled: avoidance,
             debugOverlay: debug,
             audioEnabled: audio,
@@ -91,9 +127,13 @@ public struct DesktopSettingsPayload: Codable, Equatable, Sendable {
             cameraPitchDeg: cameraPitchDeg,
             cameraYawDeg: cameraYawDeg,
             cameraZoom: cameraZoom,
+            cameraViewMode: cameraViewMode,
+            viewpointX: viewpointX,
+            viewpointZ: viewpointZ,
             terrainPreset: terrainPreset,
             autoTerrainPreset: autoTerrainPreset,
             worldAreaScale: worldAreaScale,
+            powerProfile: powerProfile,
             avoidanceEnabled: avoidanceEnabled,
             debugOverlay: debugOverlay,
             audioEnabled: audioEnabled,
@@ -106,9 +146,13 @@ public struct DesktopSettingsPayload: Codable, Equatable, Sendable {
             cameraPitchDeg: patch.cameraPitchDeg ?? cameraPitchDeg,
             cameraYawDeg: patch.cameraYawDeg ?? cameraYawDeg,
             cameraZoom: patch.cameraZoom ?? cameraZoom,
+            cameraViewMode: patch.cameraViewMode ?? cameraViewMode,
+            viewpointX: patch.viewpointX ?? viewpointX,
+            viewpointZ: patch.viewpointZ ?? viewpointZ,
             terrainPreset: patch.terrainPreset ?? terrainPreset,
             autoTerrainPreset: patch.autoTerrainPreset ?? autoTerrainPreset,
             worldAreaScale: patch.worldAreaScale ?? worldAreaScale,
+            powerProfile: patch.powerProfile ?? powerProfile,
             avoidanceEnabled: patch.avoidanceEnabled ?? avoidanceEnabled,
             debugOverlay: patch.debugOverlay ?? debugOverlay,
             audioEnabled: patch.audioEnabled ?? audioEnabled,
@@ -126,9 +170,13 @@ public struct DesktopSettingsPatch: Codable, Equatable, Sendable {
     public var cameraPitchDeg: Double?
     public var cameraYawDeg: Double?
     public var cameraZoom: Double?
+    public var cameraViewMode: DeskLiveCameraViewMode?
+    public var viewpointX: Double?
+    public var viewpointZ: Double?
     public var terrainPreset: DeskLiveTerrainPreset?
     public var autoTerrainPreset: Bool?
     public var worldAreaScale: Double?
+    public var powerProfile: DeskLivePowerProfile?
     public var avoidanceEnabled: Bool?
     public var debugOverlay: Bool?
     public var audioEnabled: Bool?
@@ -138,9 +186,13 @@ public struct DesktopSettingsPatch: Codable, Equatable, Sendable {
         cameraPitchDeg: Double? = nil,
         cameraYawDeg: Double? = nil,
         cameraZoom: Double? = nil,
+        cameraViewMode: DeskLiveCameraViewMode? = nil,
+        viewpointX: Double? = nil,
+        viewpointZ: Double? = nil,
         terrainPreset: DeskLiveTerrainPreset? = nil,
         autoTerrainPreset: Bool? = nil,
         worldAreaScale: Double? = nil,
+        powerProfile: DeskLivePowerProfile? = nil,
         avoidanceEnabled: Bool? = nil,
         debugOverlay: Bool? = nil,
         audioEnabled: Bool? = nil,
@@ -149,9 +201,13 @@ public struct DesktopSettingsPatch: Codable, Equatable, Sendable {
         self.cameraPitchDeg = cameraPitchDeg
         self.cameraYawDeg = cameraYawDeg
         self.cameraZoom = cameraZoom
+        self.cameraViewMode = cameraViewMode
+        self.viewpointX = viewpointX
+        self.viewpointZ = viewpointZ
         self.terrainPreset = terrainPreset
         self.autoTerrainPreset = autoTerrainPreset
         self.worldAreaScale = worldAreaScale
+        self.powerProfile = powerProfile
         self.avoidanceEnabled = avoidanceEnabled
         self.debugOverlay = debugOverlay
         self.audioEnabled = audioEnabled
@@ -162,9 +218,13 @@ public struct DesktopSettingsPatch: Codable, Equatable, Sendable {
         cameraPitchDeg == nil &&
         cameraYawDeg == nil &&
         cameraZoom == nil &&
+        cameraViewMode == nil &&
+        viewpointX == nil &&
+        viewpointZ == nil &&
         terrainPreset == nil &&
         autoTerrainPreset == nil &&
         worldAreaScale == nil &&
+        powerProfile == nil &&
         avoidanceEnabled == nil &&
         debugOverlay == nil &&
         audioEnabled == nil &&
@@ -179,13 +239,31 @@ public struct DesktopSettingsPatch: Codable, Equatable, Sendable {
             terrainPreset = nil
         }
 
+        let viewMode: DeskLiveCameraViewMode?
+        if let raw = dictionary["cameraViewMode"] as? String {
+            viewMode = DeskLiveCameraViewMode(rawValue: raw)
+        } else {
+            viewMode = nil
+        }
+
+        let powerProfile: DeskLivePowerProfile?
+        if let raw = dictionary["powerProfile"] as? String {
+            powerProfile = DeskLivePowerProfile(rawValue: raw)
+        } else {
+            powerProfile = nil
+        }
+
         return DesktopSettingsPatch(
             cameraPitchDeg: finiteDoubleValue(dictionary["cameraPitchDeg"]),
             cameraYawDeg: finiteDoubleValue(dictionary["cameraYawDeg"]),
             cameraZoom: finiteDoubleValue(dictionary["cameraZoom"]),
+            cameraViewMode: viewMode,
+            viewpointX: finiteDoubleValue(dictionary["viewpointX"]),
+            viewpointZ: finiteDoubleValue(dictionary["viewpointZ"]),
             terrainPreset: terrainPreset,
             autoTerrainPreset: strictBoolValue(dictionary["autoTerrainPreset"]),
             worldAreaScale: finiteDoubleValue(dictionary["worldAreaScale"]),
+            powerProfile: powerProfile,
             avoidanceEnabled: strictBoolValue(dictionary["avoidanceEnabled"]),
             debugOverlay: strictBoolValue(dictionary["debugOverlay"]),
             audioEnabled: strictBoolValue(dictionary["audioEnabled"]),
