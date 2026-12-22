@@ -7732,47 +7732,28 @@ export class StorybookWorld {
       treeHeight: number,
       canopyRadius: number,
     ) => {
-      if (useParallelPeers) {
-        let chosen = {
+      // In parallel multi-viewpoint mode, each display runs its own WebView/camera and should
+      // ONLY clear trees beneath obstacles on THAT display. Applying a peer display's widgets/icons
+      // onto this display would carve unexplained bald spots onto empty areas of this screen.
+      const treeObstacles = useParallelPeers ? this.desktopContentObstacles : activeObstacles;
+      if (treeObstacles.length === 0) {
+        return {
           offsetX: 0,
           offsetZ: 0,
           scaleFactor: 1,
           affected: false,
           hidden: false,
         };
-        for (const peer of this.parallelPeerCameras) {
-          if (peer.obstacles.length === 0) continue;
-          const res = computeScreenSpaceTreeAvoidance({
-            baseX,
-            baseY,
-            baseZ,
-            treeHeight,
-            canopyRadius,
-            obstacles: peer.obstacles,
-            projectWorldToUv: (x, y, z) =>
-              this.projectWorldToUvWithCamera(x, y, z, peer.camera),
-            unprojectUvToGround: (u, v) =>
-              this.projectScreenUvToGroundWithCamera(u, v, peer.camera),
-            groundHeightAt,
-            isBlockedGround,
-          });
-          if (!res.affected) continue;
-          if (!chosen.affected || res.scaleFactor < chosen.scaleFactor) {
-            chosen = res;
-          }
-          if (chosen.hidden) break;
-        }
-        return chosen;
       }
 
-      const cam = this.getActiveProjectionCamera();
+      const cam = useParallelPeers ? this.camera : this.getActiveProjectionCamera();
       return computeScreenSpaceTreeAvoidance({
         baseX,
         baseY,
         baseZ,
         treeHeight,
         canopyRadius,
-        obstacles: activeObstacles,
+        obstacles: treeObstacles,
         projectWorldToUv: (x, y, z) => this.projectWorldToUvWithCamera(x, y, z, cam),
         unprojectUvToGround: (u, v) => this.projectScreenUvToGroundWithCamera(u, v, cam),
         groundHeightAt,

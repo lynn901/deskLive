@@ -4972,6 +4972,30 @@ test('Parallel multi-viewpoint camera keeps viewing rays strictly parallel and s
   assert.ok(Math.abs(macbookPose.target[1] - ultrawidePose.target[1]) < 1e-6, 'target altitude must match across screens');
   assert.ok(Math.abs(macbookPose.target[2] - ultrawidePose.target[2]) < 1e-6, 'side-by-side monitors of different heights must stay on the same Z depth line');
 
+  // Verify zero horizontal viewpoint overlap even on upper-mid oblique terrain (1.8x distance)
+  // for offset heterogeneous screens (e.g. 1920x1080 + 1600x1000 shifted vertically by 240px)
+  const obliqueBase = computeTopDownCameraPose(32, 0, 3.05, 'plains', 4.0, 16 / 9);
+  const pPrimary = computeParallelViewportCameraPose(
+    obliqueBase,
+    { offsetX: 0, offsetY: 0, width: 1920, height: 1080 },
+    3520,
+    1240,
+  );
+  const pSecondary = computeParallelViewportCameraPose(
+    obliqueBase,
+    { offsetX: 1920, offsetY: 240, width: 1600, height: 1000 },
+    3520,
+    1240,
+  );
+  const farCheckDist = obliqueBase.distance * 1.8;
+  const halfHAtFar = farCheckDist * Math.tan((obliqueBase.fov * Math.PI) / 360);
+  const primaryRightEdge = pPrimary.target[0] + halfHAtFar * (1920 / 1080);
+  const secondaryLeftEdge = pSecondary.target[0] - halfHAtFar * (1600 / 1000);
+  assert.ok(
+    primaryRightEdge < secondaryLeftEdge,
+    `parallel oblique frustums should not overlap at 1.8x distance (${primaryRightEdge.toFixed(1)} >= ${secondaryLeftEdge.toFixed(1)})`,
+  );
+
   // Truly vertically-stacked monitors still shift along depth axis
   const topStack = computeParallelViewportCameraPose(
     heteroBase,
@@ -5383,7 +5407,7 @@ test('power profiles (balanced, eco, ultraEco) monotonically reduce render load 
   assert.equal(balanced.shadowsEnabled, true);
   assert.equal(eco.shadowsEnabled, true);
   assert.equal(ultra.shadowsEnabled, false);
-  assert.equal(balanced.pauseWhenOccluded, false);
+  assert.equal(balanced.pauseWhenOccluded, true);
   assert.equal(eco.pauseWhenOccluded, true);
   assert.equal(ultra.pauseWhenOccluded, true);
 

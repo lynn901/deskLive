@@ -33,9 +33,11 @@ final class DesktopWindowController: NSObject, WKScriptMessageHandler, WKNavigat
         let webView: WKWebView
         var viewportSlice: DesktopViewportSlicePayload
         var quartzFrame: ScreenRect
+        var quartzVisibleFrame: ScreenRect
         var isLoaded: Bool = false
         var isOccluded: Bool = false
         var lastDispatchedPaused: Bool = false
+        var pendingObstacles: DesktopObstaclesPayload?
     }
 
     private var managedScreens: [ManagedScreen] = []
@@ -45,7 +47,8 @@ final class DesktopWindowController: NSObject, WKScriptMessageHandler, WKNavigat
     private var distributedObservers: [NSObjectProtocol] = []
     private var occlusionTimer: Timer?
     private var isRenderPaused = false
-    private var occlusionPauseEnabled = false
+    private var occlusionPauseEnabled = true
+    private var lastReportedAllPaused = false
 
     var onWebMessage: ((WebToHostMessage, WKWebView, String?) -> Void)?
     var onScreensChanged: (() -> Void)?
@@ -122,6 +125,9 @@ final class DesktopWindowController: NSObject, WKScriptMessageHandler, WKNavigat
         }
         for name in [
             NSWorkspace.didActivateApplicationNotification,
+            NSWorkspace.didDeactivateApplicationNotification,
+            NSWorkspace.didHideApplicationNotification,
+            NSWorkspace.didUnhideApplicationNotification,
             NSWorkspace.activeSpaceDidChangeNotification
         ] {
             workspaceObservers.append(
@@ -153,7 +159,13 @@ final class DesktopWindowController: NSObject, WKScriptMessageHandler, WKNavigat
     }
 
     func setOcclusionPauseEnabled(_ enabled: Bool) {
-        guard occlusionPauseEnabled != enabled else { return }
+        if occlusionPauseEnabled == enabled {
+            if enabled && occlusionTimer == nil {
+                startOcclusionTimer()
+                evaluateScreenOcclusion()
+            }
+            return
+        }
         occlusionPauseEnabled = enabled
         if enabled {
             startOcclusionTimer()
@@ -170,15 +182,16 @@ final class DesktopWindowController: NSObject, WKScriptMessageHandler, WKNavigat
 
     private func startOcclusionTimer() {
         occlusionTimer?.invalidate()
-        let timer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.evaluateScreenOcclusion() }
         }
-        timer.tolerance = 0.6
+        timer.tolerance = 0.4
         occlusionTimer = timer
     }
 
-    /// Checks per-screen whether a foreground normal application window covers >=92% of that display
-    /// (e.g., full-screen or maximized app). Only the occluded screen pauses; visible screens keep rendering.
+    /// Checks per-screen whether foreground normal application windows (single maximized/full-screen
+    /// or split-screen/tiled multi-window layouts) jointly cover >=90% of that display's visible
+    /// desktop area. Only occluded screens pause (0% CPU/GPU); visible screens keep rendering smoothly.
     private func evaluateScreenOcclusion() {
         guard occlusionPauseEnabled, !isRenderPaused, !managedScreens.isEmpty else { return }
         let ownPID = ProcessInfo.processInfo.processIdentifier
@@ -188,15 +201,32 @@ final class DesktopWindowController: NSObject, WKScriptMessageHandler, WKNavigat
             return
         }
 
+        let ignoredSystemOwners: Set<String> = [
+            "Window Server",
+            "WindowManager",
+            "窗口管理器",
+            "Dock",
+            "程序坞",
+            "Control Center",
+            "控制中心",
+            "Notification Center",
+            "NotificationCenter",
+            "通知中心",
+            "Spotlight",
+            "聚焦",
+            "Wallpaper",
+            "墙纸"
+        ]
+
         var opaqueAppRects: [ScreenRect] = []
         for info in windowList {
             let layer = (info[kCGWindowLayer as String] as? Int) ?? 0
             if layer != 0 { continue }
-            if let alpha = info[kCGWindowAlpha as String] as? Double, alpha < 0.92 { continue }
+            if let alpha = info[kCGWindowAlpha as String] as? Double, alpha < 0.90 { continue }
             if let pid = info[kCGWindowOwnerPID as String] as? Int32, pid == ownPID { continue }
             if let num = info[kCGWindowNumber as String] as? UInt32, ownIDs.contains(num) { continue }
             if let owner = info[kCGWindowOwnerName as String] as? String,
-               owner == "Window Server" || owner == "Dock" || owner == "Finder" {
+               ignoredSystemOwners.contains(owner) {
                 continue
             }
             guard let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
@@ -204,30 +234,19 @@ final class DesktopWindowController: NSObject, WKScriptMessageHandler, WKNavigat
                   let y = boundsDict["Y"] as? Double,
                   let w = boundsDict["Width"] as? Double,
                   let h = boundsDict["Height"] as? Double,
-                  w >= 400, h >= 300 else {
+                  w >= 260, h >= 220 else {
                 continue
             }
             opaqueAppRects.append(ScreenRect(x: x, y: y, width: w, height: h))
         }
 
         for idx in managedScreens.indices {
-            let sf = managedScreens[idx].quartzFrame
-            let screenArea = max(1.0, sf.width * sf.height)
-            var occluded = false
-            for r in opaqueAppRects {
-                let ix0 = max(sf.minX, r.minX)
-                let iy0 = max(sf.minY, r.minY)
-                let ix1 = min(sf.maxX, r.maxX)
-                let iy1 = min(sf.maxY, r.maxY)
-                if ix1 > ix0 && iy1 > iy0 {
-                    let coverRatio = ((ix1 - ix0) * (iy1 - iy0)) / screenArea
-                    if coverRatio >= 0.92 {
-                        occluded = true
-                        break
-                    }
-                }
-            }
-            managedScreens[idx].isOccluded = occluded
+            let visibleRect = managedScreens[idx].quartzVisibleFrame
+            managedScreens[idx].isOccluded = ObstacleGeometry.isScreenOccluded(
+                screenVisibleRect: visibleRect,
+                windowRects: opaqueAppRects,
+                threshold: 0.90
+            )
         }
         syncAllScreenPauseStates()
     }
@@ -240,7 +259,23 @@ final class DesktopWindowController: NSObject, WKScriptMessageHandler, WKNavigat
                 managedScreens[idx].lastDispatchedPaused = shouldPause
                 let js = "window.__DESKLIVE_SET_PAUSED__ && window.__DESKLIVE_SET_PAUSED__(\(shouldPause ? "true" : "false"));"
                 managedScreens[idx].webView.evaluateJavaScript(js, completionHandler: nil)
+
+                // Flush any obstacle update queued while this display was paused
+                if !shouldPause, let queued = managedScreens[idx].pendingObstacles {
+                    managedScreens[idx].pendingObstacles = nil
+                    if let script = try? HostToWebMessage.desktopObstacles(queued).javascriptDispatchSnippet() {
+                        managedScreens[idx].webView.evaluateJavaScript(script, completionHandler: nil)
+                    }
+                }
             }
+        }
+
+        let allPaused = isRenderPaused || (!managedScreens.isEmpty && managedScreens.allSatisfy {
+            $0.isLoaded && $0.lastDispatchedPaused
+        })
+        if lastReportedAllPaused != allPaused {
+            lastReportedAllPaused = allPaused
+            onRenderPauseChanged?(allPaused)
         }
     }
 
@@ -251,11 +286,14 @@ final class DesktopWindowController: NSObject, WKScriptMessageHandler, WKNavigat
         if !paused && occlusionPauseEnabled {
             evaluateScreenOcclusion()
         }
-        onRenderPauseChanged?(paused)
     }
 
     func start() {
         rebuildWindowsForCurrentScreens()
+        if occlusionPauseEnabled {
+            startOcclusionTimer()
+            evaluateScreenOcclusion()
+        }
     }
 
     func shutdown() {
@@ -304,14 +342,22 @@ final class DesktopWindowController: NSObject, WKScriptMessageHandler, WKNavigat
     }
 
     /// Sends screen-specific obstacles to the matching screen's wallpaper WebView.
+    /// If that screen is currently paused/occluded, queues the payload until it becomes visible again.
     func sendObstacles(_ payload: DesktopObstaclesPayload, forScreenKey screenKey: String) {
-        let message = HostToWebMessage.desktopObstacles(payload)
-        guard let script = try? message.javascriptDispatchSnippet() else { return }
-
-        if let target = managedScreens.first(where: { $0.screenKey == screenKey }) {
-            target.webView.evaluateJavaScript(script, completionHandler: nil)
-        } else if let first = managedScreens.first {
-            first.webView.evaluateJavaScript(script, completionHandler: nil)
+        if let idx = managedScreens.firstIndex(where: { $0.screenKey == screenKey }) {
+            if managedScreens[idx].lastDispatchedPaused {
+                managedScreens[idx].pendingObstacles = payload
+                return
+            }
+            guard let script = try? HostToWebMessage.desktopObstacles(payload).javascriptDispatchSnippet() else { return }
+            managedScreens[idx].webView.evaluateJavaScript(script, completionHandler: nil)
+        } else if let idx = managedScreens.indices.first {
+            if managedScreens[idx].lastDispatchedPaused {
+                managedScreens[idx].pendingObstacles = payload
+                return
+            }
+            guard let script = try? HostToWebMessage.desktopObstacles(payload).javascriptDispatchSnippet() else { return }
+            managedScreens[idx].webView.evaluateJavaScript(script, completionHandler: nil)
         }
     }
 
@@ -360,6 +406,16 @@ final class DesktopWindowController: NSObject, WKScriptMessageHandler, WKNavigat
             let key = Self.screenIdentifier(for: screen)
             activeKeys.insert(key)
             let quartzFrame = screenDescriptors[idx].quartzFrame
+            let cocoaVisible = ScreenRect(
+                x: Double(screen.visibleFrame.origin.x),
+                y: Double(screen.visibleFrame.origin.y),
+                width: Double(screen.visibleFrame.size.width),
+                height: Double(screen.visibleFrame.size.height)
+            )
+            let quartzVisibleFrame = ObstacleGeometry.cocoaScreenToQuartzRect(
+                cocoaVisible,
+                primaryScreenHeight: primaryHeight
+            )
             let slice = span.slices[key] ?? DesktopViewportSlicePayload(
                 screenKey: key,
                 isPrimary: idx == 0,
@@ -376,12 +432,19 @@ final class DesktopWindowController: NSObject, WKScriptMessageHandler, WKNavigat
                 existing.window.setFrame(screen.frame, display: true)
                 existing.viewportSlice = slice
                 existing.quartzFrame = quartzFrame
+                existing.quartzVisibleFrame = quartzVisibleFrame
                 nextScreens.append(existing)
                 if existing.isLoaded {
                     send(.desktopViewport(slice), to: existing.webView)
                 }
             } else {
-                let created = createManagedScreen(for: screen, key: key, slice: slice, quartzFrame: quartzFrame)
+                let created = createManagedScreen(
+                    for: screen,
+                    key: key,
+                    slice: slice,
+                    quartzFrame: quartzFrame,
+                    quartzVisibleFrame: quartzVisibleFrame
+                )
                 nextScreens.append(created)
             }
         }
@@ -403,7 +466,8 @@ final class DesktopWindowController: NSObject, WKScriptMessageHandler, WKNavigat
         for screen: NSScreen,
         key: String,
         slice: DesktopViewportSlicePayload,
-        quartzFrame: ScreenRect
+        quartzFrame: ScreenRect,
+        quartzVisibleFrame: ScreenRect
     ) -> ManagedScreen {
         // Use zero origin when passing `screen:`; AppKit offsets contentRect by screen.frame.origin automatically.
         let window = DesktopWallpaperWindow(
@@ -442,6 +506,7 @@ final class DesktopWindowController: NSObject, WKScriptMessageHandler, WKNavigat
             webView: webView,
             viewportSlice: slice,
             quartzFrame: quartzFrame,
+            quartzVisibleFrame: quartzVisibleFrame,
             isLoaded: false
         )
     }
@@ -517,6 +582,11 @@ final class DesktopWindowController: NSObject, WKScriptMessageHandler, WKNavigat
             matchedKey = managedScreens[idx].screenKey
         }
         onWebMessage?(.ready(ReadyRequest(surface: .wallpaper)), webView, matchedKey)
+        if occlusionPauseEnabled {
+            evaluateScreenOcclusion()
+        } else {
+            syncAllScreenPauseStates()
+        }
     }
 
     func webView(

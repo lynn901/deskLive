@@ -366,7 +366,13 @@ export function computeParallelViewportCameraPose(
   const groundDownX = Math.sin(yawRad);
   const groundDownZ = Math.cos(yawRad);
 
-  const shiftRight = dxPx * worldPerPx;
+  // At oblique pitches (15°..55°), upper-screen terrain sits 1.8x..2.8x farther from the camera
+  // than the target plane D. Spreading parallel viewpoints proportionally prevents adjacent
+  // perspective frustums from overlapping and showing the same forest patch on both displays.
+  const obliqueFactor = Math.max(0, Math.min(1, (78 - basePose.pitchDeg) / 63));
+  const overlapSpread = 1.45 + obliqueFactor * 1.15;
+
+  const shiftRight = dxPx * worldPerPx * overlapSpread;
   const shiftDown = (dyPx * worldPerPx) / Math.max(0.55, pitchSin);
 
   const offsetX = rightX * shiftRight + groundDownX * shiftDown;

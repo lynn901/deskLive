@@ -19,7 +19,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         wireCallbacks()
         statusBarController.setup()
         windowController.start()
-        windowController.setOcclusionPauseEnabled(settings.powerProfile != .balanced)
+        windowController.setOcclusionPauseEnabled(true)
         obstacleDetector.start()
         envManager.start()
     }
@@ -171,7 +171,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
             settings = nextSettings.clamped()
             DesktopSettingsStore.save(settings)
-            windowController.setOcclusionPauseEnabled(settings.powerProfile != .balanced)
+            windowController.setOcclusionPauseEnabled(true)
             broadcastToAllSurfaces(.desktopSettings(settings))
 
             if !wasAvoidanceEnabled && settings.avoidanceEnabled {

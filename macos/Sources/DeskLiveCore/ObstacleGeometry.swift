@@ -791,6 +791,70 @@ public enum ObstacleGeometry {
         return false
     }
 
+    /// Computes the union coverage ratio [0, 1] of `windowRects` over `screenRect` using a fast
+    /// stratified cell grid. Handles single maximized/full-screen windows as well as split-screen
+    /// or tiled multi-window layouts covering the desktop together.
+    public static func computeScreenOcclusionRatio(
+        screenRect: ScreenRect,
+        windowRects: [ScreenRect],
+        gridCols: Int = 24,
+        gridRows: Int = 16
+    ) -> Double {
+        guard screenRect.isValid, !windowRects.isEmpty else { return 0.0 }
+        let cols = max(4, gridCols)
+        let rows = max(4, gridRows)
+
+        // Clip window rects to this screen and fast-path single-window full coverage
+        var clipped: [ScreenRect] = []
+        clipped.reserveCapacity(windowRects.count)
+        let screenArea = screenRect.width * screenRect.height
+        for r in windowRects {
+            guard r.isValid else { continue }
+            let x0 = max(screenRect.minX, r.minX)
+            let y0 = max(screenRect.minY, r.minY)
+            let x1 = min(screenRect.maxX, r.maxX)
+            let y1 = min(screenRect.maxY, r.maxY)
+            if x1 > x0 && y1 > y0 {
+                let cw = x1 - x0
+                let ch = y1 - y0
+                if (cw * ch) / screenArea >= 0.995 {
+                    return 1.0
+                }
+                clipped.append(ScreenRect(x: x0, y: y0, width: cw, height: ch))
+            }
+        }
+        guard !clipped.isEmpty else { return 0.0 }
+
+        let cellW = screenRect.width / Double(cols)
+        let cellH = screenRect.height / Double(rows)
+        var covered = 0
+        let total = cols * rows
+
+        for row in 0..<rows {
+            let cy = screenRect.minY + (Double(row) + 0.5) * cellH
+            for col in 0..<cols {
+                let cx = screenRect.minX + (Double(col) + 0.5) * cellW
+                for r in clipped {
+                    if cx >= r.minX && cx <= r.maxX && cy >= r.minY && cy <= r.maxY {
+                        covered += 1
+                        break
+                    }
+                }
+            }
+        }
+        return Double(covered) / Double(total)
+    }
+
+    /// Returns true when opaque foreground application windows jointly cover at least `threshold`
+    /// (default 90%) of a display's visible desktop work area.
+    public static func isScreenOccluded(
+        screenVisibleRect: ScreenRect,
+        windowRects: [ScreenRect],
+        threshold: Double = 0.90
+    ) -> Bool {
+        computeScreenOcclusionRatio(screenRect: screenVisibleRect, windowRects: windowRects) >= threshold
+    }
+
     private static func kindSortPriority(_ kind: DesktopObstacleKind) -> Int {
         switch kind {
         case .menubar: return 0

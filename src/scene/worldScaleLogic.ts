@@ -28,13 +28,13 @@ export const POWER_PROFILE_PRESETS: ReadonlyArray<PowerProfilePreset> = [
     id: 'balanced',
     label: '均衡',
     shortLabel: '均衡',
-    description: '30 FPS 流畅画质与实时柔影，兼顾清晰度与能耗',
+    description: '30 FPS 流畅画质与实时柔影，被软件遮挡的屏幕自动休眠',
   },
   {
     id: 'eco',
     label: '省电',
     shortLabel: '省电',
-    description: '20 FPS + 1× 渲染比例，窗口遮挡自动休眠，大幅降耗',
+    description: '20 FPS + 1× 渲染比例 + 遮挡自动休眠，大幅降耗',
   },
   {
     id: 'ultraEco',
@@ -116,7 +116,7 @@ export function computePowerProfileConfig(
     shadowRotThreshold: isWallpaperMode ? 0.045 : 0.018,
     cloudUpdateInterval: isWallpaperMode ? 0.10 : 0.033,
     ecosystemSyncInterval: 0.10,
-    pauseWhenOccluded: false,
+    pauseWhenOccluded: true,
   };
 }
 

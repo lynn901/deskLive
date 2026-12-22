@@ -910,4 +910,69 @@ final class DeskLiveCoreTests: XCTestCase {
         let parsed = WebToHostMessage.parse(body: ecoHostJSON)
         XCTAssertEqual(parsed, .ecosystemSync(snapshot))
     }
+
+    func testScreenOcclusionUnionRatioHandlesMaximizedSplitScreenAndDualDisplay() {
+        // Primary display visible desktop area (Quartz top-left origin, excluding 25px menu bar & 65px dock)
+        let primaryVisible = ScreenRect(x: 0, y: 25, width: 1920, height: 990)
+        // Secondary display to the right
+        let secondaryVisible = ScreenRect(x: 1920, y: 265, width: 1600, height: 975)
+
+        // 1. Empty windows -> 0.0 coverage, not occluded
+        XCTAssertEqual(
+            ObstacleGeometry.computeScreenOcclusionRatio(screenRect: primaryVisible, windowRects: []),
+            0.0,
+            accuracy: 1e-6
+        )
+        XCTAssertFalse(
+            ObstacleGeometry.isScreenOccluded(screenVisibleRect: primaryVisible, windowRects: [])
+        )
+
+        // 2. Single maximized window covering primary visibleFrame -> occluded on primary, visible on secondary
+        let maximizedPrimary = ScreenRect(x: 0, y: 25, width: 1920, height: 990)
+        XCTAssertGreaterThanOrEqual(
+            ObstacleGeometry.computeScreenOcclusionRatio(screenRect: primaryVisible, windowRects: [maximizedPrimary]),
+            0.99
+        )
+        XCTAssertTrue(
+            ObstacleGeometry.isScreenOccluded(screenVisibleRect: primaryVisible, windowRects: [maximizedPrimary])
+        )
+        XCTAssertEqual(
+            ObstacleGeometry.computeScreenOcclusionRatio(screenRect: secondaryVisible, windowRects: [maximizedPrimary]),
+            0.0,
+            accuracy: 1e-6
+        )
+        XCTAssertFalse(
+            ObstacleGeometry.isScreenOccluded(screenVisibleRect: secondaryVisible, windowRects: [maximizedPrimary])
+        )
+
+        // 3. Split-screen two windows (left 50% + right 50% with tiny 4px gap) jointly occlude primary
+        let leftHalf = ScreenRect(x: 0, y: 25, width: 958, height: 990)
+        let rightHalf = ScreenRect(x: 962, y: 25, width: 958, height: 990)
+        XCTAssertFalse(
+            ObstacleGeometry.isScreenOccluded(screenVisibleRect: primaryVisible, windowRects: [leftHalf])
+        )
+        XCTAssertTrue(
+            ObstacleGeometry.isScreenOccluded(screenVisibleRect: primaryVisible, windowRects: [leftHalf, rightHalf])
+        )
+
+        // 4. Partial coverage (60% width window) -> not occluded
+        let partialWindow = ScreenRect(x: 100, y: 25, width: 1152, height: 990)
+        let partialRatio = ObstacleGeometry.computeScreenOcclusionRatio(screenRect: primaryVisible, windowRects: [partialWindow])
+        XCTAssertGreaterThan(partialRatio, 0.50)
+        XCTAssertLessThan(partialRatio, 0.70)
+        XCTAssertFalse(
+            ObstacleGeometry.isScreenOccluded(screenVisibleRect: primaryVisible, windowRects: [partialWindow])
+        )
+
+        // 5. Dual-display independent occlusion: secondary occluded while primary stays visible
+        let secondaryBrowser = ScreenRect(x: 1920, y: 265, width: 1600, height: 975)
+        let primarySmallTerminal = ScreenRect(x: 80, y: 120, width: 700, height: 480)
+        let allWindows = [secondaryBrowser, primarySmallTerminal]
+        XCTAssertFalse(
+            ObstacleGeometry.isScreenOccluded(screenVisibleRect: primaryVisible, windowRects: allWindows)
+        )
+        XCTAssertTrue(
+            ObstacleGeometry.isScreenOccluded(screenVisibleRect: secondaryVisible, windowRects: allWindows)
+        )
+    }
 }
