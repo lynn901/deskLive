@@ -23,14 +23,206 @@ import {
 } from './fallenLeafLogic';
 import type { StorybookTexturePack } from './storybookTextures';
 
-const SUN_MOTE_COUNT = 300;
-const FIREFLY_COUNT = 115;
-const RAIN_STREAK_COUNT = 1600;
-const SNOW_FLAKE_COUNT = 1300;
-const MIST_PLUME_COUNT = 96;
+const SUN_MOTE_COUNT = 360;
+const FIREFLY_LANDMARK_COUNT = 60;
+const FIREFLY_COUNT = 170;
+const RAIN_STREAK_COUNT = 2600;
+const SNOW_FLAKE_COUNT = 1900;
+const MIST_PLUME_COUNT = 128;
 const LEAF_POOL_COUNT = 360;
 const BURST_POOL_COUNT = 320;
 const DEFAULT_LEAF_PALETTE = [0x588b4e, 0x79a653, 0xa8c658, 0x4b7d48, 0xc9b44a];
+
+export interface WeatherVolumeBounds {
+  /** Center of the full-screen visible weather footprint in world XZ. */
+  centerX: number;
+  centerZ: number;
+  /** Full-screen visible footprint width & depth in world units. */
+  spanX: number;
+  spanZ: number;
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+  /** Tighter near-to-midground curtain center & span so zoomed-out rain/snow retains lush parallax depth. */
+  nearCenterX: number;
+  nearCenterZ: number;
+  nearSpanX: number;
+  nearSpanZ: number;
+  /** Reference terrain elevation near the camera focus. */
+  refGroundY: number;
+  /** Vertical ceiling height above local ground for full-screen precipitation coverage. */
+  ceilingHeight: number;
+  /** Relative camera distance scale compared to standard 1x zoom (~38 units), clamped to [1.0, 3.6]. */
+  viewScale: number;
+}
+
+export const DEFAULT_WEATHER_VOLUME: WeatherVolumeBounds = {
+  centerX: 0,
+  centerZ: 0,
+  spanX: 64,
+  spanZ: 56,
+  minX: -32,
+  maxX: 32,
+  minZ: -28,
+  maxZ: 28,
+  nearCenterX: 0,
+  nearCenterZ: 4,
+  nearSpanX: 40,
+  nearSpanZ: 36,
+  refGroundY: 4,
+  ceilingHeight: 28,
+  viewScale: 1,
+};
+
+/**
+ * Smoothly wraps `value` into the half-open interval `[center - span/2, center + span/2)`.
+ */
+export function wrapCoordinateAroundCenter(value: number, center: number, span: number): number {
+  const safeSpan = Math.max(1, span);
+  const min = center - safeSpan * 0.5;
+  const offset = value - min;
+  return min + (((offset % safeSpan) + safeSpan) % safeSpan);
+}
+
+/**
+ * Remaps a wrapped particle coordinate when the camera-anchored weather volume pans or resizes.
+ * - On pure panning (span unchanged), uses seamless toroidal wrap so particles glide smoothly.
+ * - On zoom/pitch resize (span changed > 4%), proportionally stretches relative coordinates so
+ *   particles immediately distribute evenly across the entire expanded/shrunk viewport.
+ */
+export function remapWrappedCoordinate(
+  value: number,
+  prevCenter: number,
+  prevSpan: number,
+  nextCenter: number,
+  nextSpan: number,
+): number {
+  const safePrevSpan = Math.max(1, prevSpan);
+  const safeNextSpan = Math.max(1, nextSpan);
+  const ratio = safeNextSpan / safePrevSpan;
+  if (Math.abs(ratio - 1) > 0.04) {
+    const scaled = nextCenter + (value - prevCenter) * ratio;
+    return wrapCoordinateAroundCenter(scaled, nextCenter, safeNextSpan);
+  }
+  return wrapCoordinateAroundCenter(value, nextCenter, safeNextSpan);
+}
+
+const _ndcCornerScratch = new THREE.Vector3();
+const _rayDirScratch = new THREE.Vector3();
+const _camPosScratch = new THREE.Vector3();
+const _NDC_SAMPLE_POINTS: ReadonlyArray<readonly [number, number]> = [
+  [-1, -1],
+  [1, -1],
+  [-1, 0],
+  [1, 0],
+  [-1, 1],
+  [1, 1],
+  [0, 0],
+];
+
+/**
+ * Computes a world-space weather particle volume strictly enclosing the active camera's visible
+ * frustum — supporting 1x..4x zoom, 15°..90° pitch, single-viewpoint panoramic `setViewOffset`,
+ * and independent parallel multi-display viewpoints.
+ */
+export function computeWeatherVolumeFromCamera(
+  camera: THREE.PerspectiveCamera,
+  target: { x: number; y: number; z: number },
+  refGroundY?: number,
+): WeatherVolumeBounds {
+  camera.updateMatrixWorld();
+  _camPosScratch.setFromMatrixPosition(camera.matrixWorld);
+  const camX = _camPosScratch.x;
+  const camY = _camPosScratch.y;
+  const camZ = _camPosScratch.z;
+
+  const baseGroundY =
+    typeof refGroundY === 'number' && Number.isFinite(refGroundY)
+      ? refGroundY
+      : groundHeightAt(target.x, target.z);
+
+  const camDist = Math.max(
+    12,
+    Math.hypot(camX - target.x, camY - target.y, camZ - target.z),
+  );
+  const viewScale = Math.max(1.0, Math.min(3.6, camDist / 38));
+  const maxRayDist = Math.min(260, Math.max(78, camDist * 2.15));
+
+  let minX = target.x;
+  let maxX = target.x;
+  let minZ = target.z;
+  let maxZ = target.z;
+
+  const includePoint = (px: number, pz: number) => {
+    if (!Number.isFinite(px) || !Number.isFinite(pz)) return;
+    if (px < minX) minX = px;
+    if (px > maxX) maxX = px;
+    if (pz < minZ) minZ = pz;
+    if (pz > maxZ) maxZ = pz;
+  };
+
+  // Include a point slightly ahead of the camera so foreground bottom corners stay lush
+  const toTargetLen = Math.hypot(target.x - camX, target.z - camZ) || 1;
+  const nearAhead = Math.min(22, camDist * 0.28);
+  includePoint(
+    camX + ((target.x - camX) / toTargetLen) * nearAhead,
+    camZ + ((target.z - camZ) / toTargetLen) * nearAhead,
+  );
+
+  for (let i = 0; i < _NDC_SAMPLE_POINTS.length; i++) {
+    const [nx, ny] = _NDC_SAMPLE_POINTS[i];
+    _ndcCornerScratch.set(nx, ny, 0.5).unproject(camera);
+    _rayDirScratch.subVectors(_ndcCornerScratch, _camPosScratch);
+    const len = _rayDirScratch.length();
+    if (len < 1e-5) continue;
+    _rayDirScratch.multiplyScalar(1 / len);
+
+    let t = maxRayDist;
+    if (_rayDirScratch.y < -0.04) {
+      const tGround = (baseGroundY - camY) / _rayDirScratch.y;
+      if (Number.isFinite(tGround) && tGround > 0) {
+        t = Math.min(maxRayDist, Math.max(6, tGround));
+      }
+    }
+    includePoint(camX + _rayDirScratch.x * t, camZ + _rayDirScratch.z * t);
+  }
+
+  // Add 14% padding so wind-slanted rain/snow never exposes an empty margin at screen edges
+  const rawCenterX = (minX + maxX) * 0.5;
+  const rawCenterZ = (minZ + maxZ) * 0.5;
+  const spanX = Math.max(64, Math.min(380, (maxX - minX) * 1.14 + 12));
+  const spanZ = Math.max(56, Math.min(380, (maxZ - minZ) * 1.14 + 12));
+
+  // Inner curtain sits between camera and focus so low-angle sky views and zoomed-out overviews
+  // always have crisp, parallax-rich foreground precipitation right across the full viewport.
+  const nearBlend = 0.42;
+  const nearCenterX = rawCenterX * (1 - nearBlend) + camX * nearBlend;
+  const nearCenterZ = rawCenterZ * (1 - nearBlend) + camZ * nearBlend;
+  const nearSpanX = Math.max(40, Math.min(180, spanX * 0.52));
+  const nearSpanZ = Math.max(36, Math.min(180, spanZ * 0.52));
+
+  const camHeightAboveGround = Math.max(8, camY - baseGroundY);
+  const ceilingHeight = Math.max(26, Math.min(115, camHeightAboveGround * 1.25 + 16));
+
+  return {
+    centerX: rawCenterX,
+    centerZ: rawCenterZ,
+    spanX,
+    spanZ,
+    minX: rawCenterX - spanX * 0.5,
+    maxX: rawCenterX + spanX * 0.5,
+    minZ: rawCenterZ - spanZ * 0.5,
+    maxZ: rawCenterZ + spanZ * 0.5,
+    nearCenterX,
+    nearCenterZ,
+    nearSpanX,
+    nearSpanZ,
+    refGroundY: baseGroundY,
+    ceilingHeight,
+    viewScale,
+  };
+}
 
 export interface LeafSimulationEnv {
   gravityMode: GravityMode;
@@ -119,8 +311,10 @@ export class StorybookParticleSystem {
   private fireflyIntensity = 0;
   private rainIntensity = DEFAULT_PRECIPITATION_INTENSITY;
   private snowIntensity = DEFAULT_PRECIPITATION_INTENSITY;
-  private activeRainCount = 720;
-  private activeSnowCount = 560;
+  private activeRainCount = 1100;
+  private activeSnowCount = 820;
+  private volume: WeatherVolumeBounds = { ...DEFAULT_WEATHER_VOLUME };
+  private volumeInitialized = false;
 
   // 1a. Sunny golden pollen / sunlit dust motes
   private readonly sunPoints: THREE.Points;
@@ -139,12 +333,14 @@ export class StorybookParticleSystem {
   // 1b. Rain wind-slanted watercolor streaks (LineSegments)
   private readonly rainLines: THREE.LineSegments;
   private readonly rainPositions: Float32Array;
-  private readonly rainHeads: Float32Array; // x, y, z, speed per drop
+  private readonly rainHeads: Float32Array; // x, y, z, fallSpeed per drop
+  private readonly rainGroundY: Float32Array; // cached terrain height under each drop
   private readonly rainMat: THREE.LineBasicMaterial;
 
   // 1c. Snow fluttering crystal flakes
   private readonly snowPoints: THREE.Points;
   private readonly snowPositions: Float32Array;
+  private readonly snowGroundY: Float32Array; // cached terrain height under each flake
   private readonly snowSeeds: Float32Array;
   private readonly snowMat: THREE.PointsMaterial;
 
@@ -284,16 +480,23 @@ export class StorybookParticleSystem {
     const rainGeo = new THREE.BufferGeometry();
     this.rainPositions = new Float32Array(RAIN_STREAK_COUNT * 6); // 2 vertices per streak
     this.rainHeads = new Float32Array(RAIN_STREAK_COUNT * 4); // x, y, z, fallSpeed
+    this.rainGroundY = new Float32Array(RAIN_STREAK_COUNT);
     for (let i = 0; i < RAIN_STREAK_COUNT; i++) {
-      const x = (this.rand() - 0.5) * 58;
-      const z = -26 + this.rand() * 52;
+      const isNear = i % 3 === 0;
+      const cx = isNear ? this.volume.nearCenterX : this.volume.centerX;
+      const cz = isNear ? this.volume.nearCenterZ : this.volume.centerZ;
+      const sx = isNear ? this.volume.nearSpanX : this.volume.spanX;
+      const sz = isNear ? this.volume.nearSpanZ : this.volume.spanZ;
+      const x = cx + (this.rand() - 0.5) * sx;
+      const z = cz + (this.rand() - 0.5) * sz;
       const gy = groundHeightAt(x, z);
-      const y = gy + 1.0 + this.rand() * 24;
+      const y = gy + 0.8 + this.rand() * this.volume.ceilingHeight;
       const spd = 16.5 + this.rand() * 7.5;
       this.rainHeads[i * 4 + 0] = x;
       this.rainHeads[i * 4 + 1] = y;
       this.rainHeads[i * 4 + 2] = z;
       this.rainHeads[i * 4 + 3] = spd;
+      this.rainGroundY[i] = gy;
 
       this.rainPositions[i * 6 + 0] = x;
       this.rainPositions[i * 6 + 1] = y;
@@ -317,15 +520,22 @@ export class StorybookParticleSystem {
     // --- 1c. Snow fluttering crystal flakes ---
     const snowGeo = new THREE.BufferGeometry();
     this.snowPositions = new Float32Array(SNOW_FLAKE_COUNT * 3);
+    this.snowGroundY = new Float32Array(SNOW_FLAKE_COUNT);
     this.snowSeeds = new Float32Array(SNOW_FLAKE_COUNT);
     for (let i = 0; i < SNOW_FLAKE_COUNT; i++) {
-      const x = (this.rand() - 0.5) * 60;
-      const z = -30 + this.rand() * 54;
+      const isNear = i % 3 === 0;
+      const cx = isNear ? this.volume.nearCenterX : this.volume.centerX;
+      const cz = isNear ? this.volume.nearCenterZ : this.volume.centerZ;
+      const sx = isNear ? this.volume.nearSpanX : this.volume.spanX;
+      const sz = isNear ? this.volume.nearSpanZ : this.volume.spanZ;
+      const x = cx + (this.rand() - 0.5) * sx;
+      const z = cz + (this.rand() - 0.5) * sz;
       const gy = groundHeightAt(x, z);
-      const y = gy + 0.5 + this.rand() * 20;
+      const y = gy + 0.5 + this.rand() * this.volume.ceilingHeight;
       this.snowPositions[i * 3 + 0] = x;
       this.snowPositions[i * 3 + 1] = y;
       this.snowPositions[i * 3 + 2] = z;
+      this.snowGroundY[i] = gy;
       this.snowSeeds[i] = this.rand() * Math.PI * 2;
     }
     snowGeo.setAttribute('position', new THREE.BufferAttribute(this.snowPositions, 3));
@@ -485,38 +695,212 @@ export class StorybookParticleSystem {
   public setWeather(weather: WeatherType): void {
     this.weather = weather;
     this.syncWeatherAndTimeVisuals();
+    this.layoutMistPlumesForWeather(weather);
+  }
+
+  private layoutMistPlumesForWeather(weather: WeatherType): void {
+    const vol = this.volume;
+    const spanX = Math.max(76, vol.spanX * 1.08);
+    const spanZ = Math.max(66, vol.spanZ * 1.08);
+    const minX = vol.centerX - spanX * 0.5;
+    const minZ = vol.centerZ - spanZ * 0.5;
+    const heightScale = 1 + (vol.viewScale - 1) * 0.45;
 
     if (weather === 'cloudy') {
       // High drifting overcast watercolor cloud wisps across the upper sky & ridges
       for (let i = 0; i < MIST_PLUME_COUNT; i++) {
-        const x = this.mistPositions[i * 3 + 0];
-        const z = -54 + (i / MIST_PLUME_COUNT) * 66;
+        const x = wrapCoordinateAroundCenter(this.mistPositions[i * 3 + 0], vol.centerX, spanX);
+        const z = minZ + ((i + 0.5) / MIST_PLUME_COUNT) * spanZ;
         const gy = groundHeightAt(x, z);
+        this.mistPositions[i * 3 + 0] = x;
         this.mistPositions[i * 3 + 2] = z;
-        this.mistPositions[i * 3 + 1] = Math.max(gy + 11.5, 19.5) + (this.mistSeeds[i] % 6.5);
+        this.mistPositions[i * 3 + 1] =
+          Math.max(gy + 11.5 * heightScale, 19.5 * heightScale) + (this.mistSeeds[i] % 6.5);
       }
       this.mistPoints.geometry.attributes.position.needsUpdate = true;
     } else if (weather === 'fog') {
       // Thick poetic valley morning/night mist hugging the hollow & hillside
       for (let i = 0; i < MIST_PLUME_COUNT; i++) {
-        const x = this.mistPositions[i * 3 + 0];
-        const z = -42 + (i / MIST_PLUME_COUNT) * 62;
+        const x = wrapCoordinateAroundCenter(this.mistPositions[i * 3 + 0], vol.centerX, spanX);
+        const z = minZ + ((i + 0.5) / MIST_PLUME_COUNT) * spanZ;
         const gy = groundHeightAt(x, z);
+        this.mistPositions[i * 3 + 0] = x;
         this.mistPositions[i * 3 + 2] = z;
-        this.mistPositions[i * 3 + 1] = gy + 0.8 + (this.mistSeeds[i] % 5.8);
+        this.mistPositions[i * 3 + 1] = gy + 0.8 + (this.mistSeeds[i] % (5.8 * heightScale));
       }
       this.mistPoints.geometry.attributes.position.needsUpdate = true;
     } else if (weather === 'rain') {
       // Soft rain-veil low cloud haze paired with slanted rain streaks
       for (let i = 0; i < MIST_PLUME_COUNT; i++) {
-        const x = this.mistPositions[i * 3 + 0];
-        const z = -50 + (i / MIST_PLUME_COUNT) * 62;
+        const x = minX + (((i * 0.61803398875) % 1) * spanX);
+        const z = minZ + ((i + 0.5) / MIST_PLUME_COUNT) * spanZ;
         const gy = groundHeightAt(x, z);
+        this.mistPositions[i * 3 + 0] = x;
         this.mistPositions[i * 3 + 2] = z;
-        this.mistPositions[i * 3 + 1] = Math.max(gy + 9.0, 16.5) + (this.mistSeeds[i] % 5.0);
+        this.mistPositions[i * 3 + 1] =
+          Math.max(gy + 9.0 * heightScale, 16.5 * heightScale) + (this.mistSeeds[i] % 5.0);
       }
       this.mistPoints.geometry.attributes.position.needsUpdate = true;
     }
+  }
+
+  /**
+   * Synchronizes the camera-anchored weather particle volume and remaps particle distributions
+   * whenever the visible footprint expands, shrinks, or shifts to a distant viewpoint.
+   */
+  public setWeatherVolume(next: WeatherVolumeBounds): void {
+    const prev = this.volume;
+    const isFirstSync = !this.volumeInitialized;
+    const spanChanged =
+      Math.abs(next.spanX / Math.max(1, prev.spanX) - 1) > 0.04 ||
+      Math.abs(next.spanZ / Math.max(1, prev.spanZ) - 1) > 0.04 ||
+      Math.abs(next.ceilingHeight / Math.max(1, prev.ceilingHeight) - 1) > 0.08;
+    const centerJumped =
+      Math.hypot(next.centerX - prev.centerX, next.centerZ - prev.centerZ) > 20;
+    const viewScaleChanged = Math.abs(next.viewScale - prev.viewScale) > 0.03;
+
+    this.volume = next;
+    this.volumeInitialized = true;
+
+    if (isFirstSync || viewScaleChanged) {
+      this.syncWeatherAndTimeVisuals();
+    }
+
+    if (!isFirstSync && !spanChanged && !centerJumped) {
+      return;
+    }
+
+    const ceilRatio = next.ceilingHeight / Math.max(1, prev.ceilingHeight);
+
+    // Remap rain streaks across both outer full-screen tier and inner near-view curtain
+    for (let i = 0; i < RAIN_STREAK_COUNT; i++) {
+      const hi = i * 4;
+      const isNear = i % 3 === 0;
+      const prevCx = isNear ? prev.nearCenterX : prev.centerX;
+      const prevCz = isNear ? prev.nearCenterZ : prev.centerZ;
+      const prevSx = isNear ? prev.nearSpanX : prev.spanX;
+      const prevSz = isNear ? prev.nearSpanZ : prev.spanZ;
+      const nextCx = isNear ? next.nearCenterX : next.centerX;
+      const nextCz = isNear ? next.nearCenterZ : next.centerZ;
+      const nextSx = isNear ? next.nearSpanX : next.spanX;
+      const nextSz = isNear ? next.nearSpanZ : next.spanZ;
+      const tierCeiling = isNear ? next.ceilingHeight * 0.82 : next.ceilingHeight;
+
+      const x = isFirstSync
+        ? nextCx + (this.rand() - 0.5) * nextSx
+        : remapWrappedCoordinate(this.rainHeads[hi + 0], prevCx, prevSx, nextCx, nextSx);
+      const z = isFirstSync
+        ? nextCz + (this.rand() - 0.5) * nextSz
+        : remapWrappedCoordinate(this.rainHeads[hi + 2], prevCz, prevSz, nextCz, nextSz);
+      const prevGy = this.rainGroundY[i];
+      const nextGy = groundHeightAt(x, z);
+      const relY = Math.max(0.4, (this.rainHeads[hi + 1] - prevGy) * ceilRatio);
+      const wrappedRelY = isFirstSync
+        ? 0.5 + this.rand() * tierCeiling
+        : 0.4 + (relY % Math.max(8, tierCeiling));
+
+      this.rainHeads[hi + 0] = x;
+      this.rainHeads[hi + 1] = nextGy + wrappedRelY;
+      this.rainHeads[hi + 2] = z;
+      this.rainGroundY[i] = nextGy;
+    }
+
+    // Remap snowflakes across both outer full-screen tier and inner near-view curtain
+    for (let i = 0; i < SNOW_FLAKE_COUNT; i++) {
+      const idx = i * 3;
+      const isNear = i % 3 === 0;
+      const prevCx = isNear ? prev.nearCenterX : prev.centerX;
+      const prevCz = isNear ? prev.nearCenterZ : prev.centerZ;
+      const prevSx = isNear ? prev.nearSpanX : prev.spanX;
+      const prevSz = isNear ? prev.nearSpanZ : prev.spanZ;
+      const nextCx = isNear ? next.nearCenterX : next.centerX;
+      const nextCz = isNear ? next.nearCenterZ : next.centerZ;
+      const nextSx = isNear ? next.nearSpanX : next.spanX;
+      const nextSz = isNear ? next.nearSpanZ : next.spanZ;
+      const tierCeiling = isNear ? next.ceilingHeight * 0.80 : next.ceilingHeight * 0.92;
+
+      const x = isFirstSync
+        ? nextCx + (this.rand() - 0.5) * nextSx
+        : remapWrappedCoordinate(this.snowPositions[idx], prevCx, prevSx, nextCx, nextSx);
+      const z = isFirstSync
+        ? nextCz + (this.rand() - 0.5) * nextSz
+        : remapWrappedCoordinate(this.snowPositions[idx + 2], prevCz, prevSz, nextCz, nextSz);
+      const prevGy = this.snowGroundY[i];
+      const nextGy = groundHeightAt(x, z);
+      const relY = Math.max(0.4, (this.snowPositions[idx + 1] - prevGy) * ceilRatio);
+      const wrappedRelY = isFirstSync
+        ? 0.5 + this.rand() * tierCeiling
+        : 0.4 + (relY % Math.max(8, tierCeiling));
+
+      this.snowPositions[idx] = x;
+      this.snowPositions[idx + 1] = nextGy + wrappedRelY;
+      this.snowPositions[idx + 2] = z;
+      this.snowGroundY[i] = nextGy;
+    }
+
+    // Remap sunny pollen motes across full visible viewport
+    for (let i = 0; i < SUN_MOTE_COUNT; i++) {
+      const idx = i * 3;
+      const x = isFirstSync
+        ? next.centerX + (this.rand() - 0.5) * next.spanX
+        : remapWrappedCoordinate(this.sunPositions[idx], prev.centerX, prev.spanX, next.centerX, next.spanX);
+      const z = isFirstSync
+        ? next.centerZ + (this.rand() - 0.5) * next.spanZ
+        : remapWrappedCoordinate(this.sunPositions[idx + 2], prev.centerZ, prev.spanZ, next.centerZ, next.spanZ);
+      const gy = groundHeightAt(x, z);
+      this.sunPositions[idx] = x;
+      this.sunPositions[idx + 1] = gy + 0.6 + ((this.sunSeeds[i] * 1.9) % Math.max(12, next.ceilingHeight * 0.45));
+      this.sunPositions[idx + 2] = z;
+    }
+
+    // Remap background meadow/forest fireflies (landmark fireflies stay anchored at pond & lone tree)
+    for (let i = FIREFLY_LANDMARK_COUNT; i < FIREFLY_COUNT; i++) {
+      const idx = i * 3;
+      const x = isFirstSync
+        ? next.centerX + (this.rand() - 0.5) * next.spanX
+        : remapWrappedCoordinate(this.fireflyPositions[idx], prev.centerX, prev.spanX, next.centerX, next.spanX);
+      const z = isFirstSync
+        ? next.centerZ + (this.rand() - 0.5) * next.spanZ
+        : remapWrappedCoordinate(this.fireflyPositions[idx + 2], prev.centerZ, prev.spanZ, next.centerZ, next.spanZ);
+      const gy = groundHeightAt(x, z);
+      this.fireflyPositions[idx] = x;
+      this.fireflyPositions[idx + 1] = gy + 0.5 + (this.fireflySeeds[i] % 4.6);
+      this.fireflyPositions[idx + 2] = z;
+    }
+
+    // Remap mist plumes for active mist-bearing weather
+    const prevMistSx = Math.max(76, prev.spanX * 1.08);
+    const prevMistSz = Math.max(66, prev.spanZ * 1.08);
+    const nextMistSx = Math.max(76, next.spanX * 1.08);
+    const nextMistSz = Math.max(66, next.spanZ * 1.08);
+    const mistHeightScale = 1 + (next.viewScale - 1) * 0.45;
+    for (let i = 0; i < MIST_PLUME_COUNT; i++) {
+      const idx = i * 3;
+      const x = isFirstSync
+        ? next.centerX + (this.rand() - 0.5) * nextMistSx
+        : remapWrappedCoordinate(this.mistPositions[idx], prev.centerX, prevMistSx, next.centerX, nextMistSx);
+      const z = isFirstSync
+        ? next.centerZ + (this.rand() - 0.5) * nextMistSz
+        : remapWrappedCoordinate(this.mistPositions[idx + 2], prev.centerZ, prevMistSz, next.centerZ, nextMistSz);
+      const gy = groundHeightAt(x, z);
+      this.mistPositions[idx] = x;
+      this.mistPositions[idx + 2] = z;
+      if (this.weather === 'cloudy') {
+        this.mistPositions[idx + 1] =
+          Math.max(gy + 11.5 * mistHeightScale, 19.5 * mistHeightScale) + (this.mistSeeds[i] % 6.5);
+      } else if (this.weather === 'rain') {
+        this.mistPositions[idx + 1] =
+          Math.max(gy + 9.0 * mistHeightScale, 16.5 * mistHeightScale) + (this.mistSeeds[i] % 5.0);
+      } else {
+        this.mistPositions[idx + 1] = gy + 0.9 + (this.mistSeeds[i] % (5.6 * mistHeightScale));
+      }
+    }
+
+    this.rainLines.geometry.attributes.position.needsUpdate = true;
+    this.snowPoints.geometry.attributes.position.needsUpdate = true;
+    this.sunPoints.geometry.attributes.position.needsUpdate = true;
+    this.fireflyPoints.geometry.attributes.position.needsUpdate = true;
+    this.mistPoints.geometry.attributes.position.needsUpdate = true;
   }
 
   private syncWeatherAndTimeVisuals(): void {
@@ -524,42 +908,46 @@ export class StorybookParticleSystem {
     const intensitySpan = Math.max(0.01, PRECIPITATION_INTENSITY_MAX - PRECIPITATION_INTENSITY_MIN);
     const rainNorm = Math.max(0, Math.min(1, (this.rainIntensity - PRECIPITATION_INTENSITY_MIN) / intensitySpan));
     const snowNorm = Math.max(0, Math.min(1, (this.snowIntensity - PRECIPITATION_INTENSITY_MIN) / intensitySpan));
+    const viewScale = this.volume.viewScale;
 
     this.sunPoints.visible = !isNight && this.weather === 'sunny';
+    this.sunMat.size = 0.44 * (1 + (viewScale - 1) * 0.40);
     this.fireflyPoints.visible = isNight && this.fireflyIntensity > 0.05;
+    this.fireflyMat.size = 0.56 * (1 + (viewScale - 1) * 0.36);
     this.fireflyMat.opacity = Math.min(1, this.fireflyIntensity * 0.96);
 
     this.activeRainCount = Math.max(
-      140,
-      Math.min(RAIN_STREAK_COUNT, Math.round(160 + rainNorm * (RAIN_STREAK_COUNT - 160))),
+      260,
+      Math.min(RAIN_STREAK_COUNT, Math.round(320 + rainNorm * (RAIN_STREAK_COUNT - 320))),
     );
     this.rainLines.geometry.setDrawRange(0, this.activeRainCount * 2);
     this.rainLines.visible = this.weather === 'rain';
     this.rainMat.color.setHex(isNight ? 0x9ec0d4 : 0xe2eef0);
-    this.rainMat.opacity = (isNight ? 0.34 : 0.42) + rainNorm * (isNight ? 0.32 : 0.36);
+    this.rainMat.opacity = (isNight ? 0.34 : 0.44) + rainNorm * (isNight ? 0.32 : 0.36);
 
     this.activeSnowCount = Math.max(
-      120,
-      Math.min(SNOW_FLAKE_COUNT, Math.round(130 + snowNorm * (SNOW_FLAKE_COUNT - 130))),
+      200,
+      Math.min(SNOW_FLAKE_COUNT, Math.round(240 + snowNorm * (SNOW_FLAKE_COUNT - 240))),
     );
     this.snowPoints.geometry.setDrawRange(0, this.activeSnowCount);
     this.snowPoints.visible = this.weather === 'snow';
     this.snowMat.color.setHex(isNight ? 0xdbe9fa : 0xffffff);
-    this.snowMat.size = 0.38 + snowNorm * 0.34;
+    this.snowMat.size = (0.38 + snowNorm * 0.34) * (1 + (viewScale - 1) * 0.45);
     this.snowMat.opacity = 0.74 + snowNorm * 0.24;
 
     this.mistPoints.visible =
       this.weather === 'cloudy' || this.weather === 'fog' || this.weather === 'rain';
+    const mistSizeScale = 1 + (viewScale - 1) * 0.55;
     if (this.weather === 'cloudy') {
-      this.mistMat.size = 24.0;
+      this.mistMat.size = 24.0 * mistSizeScale;
       this.mistMat.opacity = isNight ? 0.24 : 0.44;
       this.mistMat.color.setHex(isNight ? 0x2f4358 : 0xe0e7e4);
     } else if (this.weather === 'fog') {
-      this.mistMat.size = 18.5;
+      this.mistMat.size = 18.5 * mistSizeScale;
       this.mistMat.opacity = isNight ? 0.36 : 0.56;
       this.mistMat.color.setHex(isNight ? 0x456372 : 0xf3f6ec);
     } else if (this.weather === 'rain') {
-      this.mistMat.size = 19.5 + rainNorm * 7.0;
+      this.mistMat.size = (19.5 + rainNorm * 7.0) * mistSizeScale;
       this.mistMat.opacity = (isNight ? 0.14 : 0.19) + rainNorm * (isNight ? 0.18 : 0.24);
       this.mistMat.color.setHex(isNight ? 0x2b404e : 0xc8d8da);
     }
@@ -851,17 +1239,24 @@ export class StorybookParticleSystem {
     gusts: readonly WindGust[],
     windDirectionDeg = 75,
     leafEnv?: LeafSimulationEnv,
+    weatherVolume?: WeatherVolumeBounds,
   ): void {
     const safeDt = Math.min(dt, 0.05);
     const windDir = windDirectionVector(windDirectionDeg);
+
+    if (weatherVolume) {
+      this.setWeatherVolume(weatherVolume);
+    }
+    const vol = this.volume;
 
     const hasGusts = gusts.length > 0;
     const baseWindX = windDir.x * windStrength;
     const baseWindZ = windDir.z * windStrength;
 
-    // 1a. Update Sunny warm sunlit motes
+    // 1a. Update Sunny warm sunlit motes across full visible viewport
     if (this.sunPoints.visible) {
       const posArr = this.sunPositions;
+      const sunMaxHeight = Math.max(15, vol.ceilingHeight * 0.48);
       for (let i = 0; i < SUN_MOTE_COUNT; i++) {
         const idx = i * 3;
         const seed = this.sunSeeds[i];
@@ -882,16 +1277,12 @@ export class StorybookParticleSystem {
         z += (wz * 0.32 + Math.cos(elapsed * 0.6 + seed * 1.3) * 0.25) * safeDt;
         y += (Math.sin(elapsed * 1.15 + seed) * 0.34 + wy * 0.28) * safeDt;
 
-        if (x > 32) x = -32;
-        if (x < -32) x = 32;
-        if (z > 22) z = -34;
-        if (z < -36) z = 20;
+        x = wrapCoordinateAroundCenter(x, vol.centerX, vol.spanX);
+        z = wrapCoordinateAroundCenter(z, vol.centerZ, vol.spanZ);
 
-        if (y < 14.5 || y > 24) {
-          const gy = groundHeightAt(x, z);
-          if (y < gy + 0.35) y = gy + 7.5 + (seed % 4);
-          if (y > gy + 15) y = gy + 1.2;
-        }
+        const gy = groundHeightAt(x, z);
+        if (y < gy + 0.35) y = gy + 7.5 + (seed % 4);
+        if (y > gy + sunMaxHeight) y = gy + 1.2 + (seed % 3);
 
         posArr[idx] = x;
         posArr[idx + 1] = y;
@@ -900,7 +1291,7 @@ export class StorybookParticleSystem {
       this.sunPoints.geometry.attributes.position.needsUpdate = true;
     }
 
-    // 1a-night. Update softly pulsing golden fireflies over clearing & pond
+    // 1a-night. Update softly pulsing golden fireflies over clearing, pond & full visible forest
     if (this.fireflyPoints.visible) {
       const posArr = this.fireflyPositions;
       const colArr = this.fireflyColors;
@@ -916,16 +1307,19 @@ export class StorybookParticleSystem {
         z += (Math.cos(elapsed * 0.58 + seed * 1.4) * 0.34 + baseWindZ * 0.14) * safeDt;
         y += Math.sin(elapsed * 1.35 + seed * 1.9) * 0.26 * safeDt;
 
-        if (x > 24) x = -24;
-        if (x < -24) x = 24;
-        if (z > 19) z = -22;
-        if (z < -26) z = 17;
-
-        if (y < 12.5 || y > 16.5) {
-          const gy = groundHeightAt(x, z);
-          if (y < gy + 0.32) y = gy + 0.65;
-          if (y > gy + 5.2) y = gy + 4.4;
+        if (i < FIREFLY_LANDMARK_COUNT) {
+          if (x > 24) x = -24;
+          if (x < -24) x = 24;
+          if (z > 19) z = -22;
+          if (z < -26) z = 17;
+        } else {
+          x = wrapCoordinateAroundCenter(x, vol.centerX, vol.spanX);
+          z = wrapCoordinateAroundCenter(z, vol.centerZ, vol.spanZ);
         }
+
+        const gy = groundHeightAt(x, z);
+        if (y < gy + 0.32) y = gy + 0.65;
+        if (y > gy + 5.6) y = gy + 4.4;
 
         posArr[idx] = x;
         posArr[idx + 1] = y;
@@ -941,16 +1335,41 @@ export class StorybookParticleSystem {
       this.fireflyPoints.geometry.attributes.color.needsUpdate = true;
     }
 
-    // 1b. Update Wind-Slanted Rain Streaks + gentle foreground splashes
+    // 1b. Update Wind-Slanted Rain Streaks across full camera-anchored volume (outer global + inner curtain)
     if (this.rainLines.visible) {
       const slantX = windDir.x * (0.9 + windStrength * 3.4);
       const slantZ = windDir.z * (0.9 + windStrength * 3.4);
       const rainSpeedScale = 0.74 + 0.30 * this.rainIntensity;
-      const streakLen = 0.050 + 0.024 * this.rainIntensity;
-      const splashChance = 0.012 + 0.036 * this.rainIntensity;
+      const baseStreakLen = (0.052 + 0.024 * this.rainIntensity) * (1 + (vol.viewScale - 1) * 0.62);
+      const nearStreakLen = baseStreakLen * 0.74;
+      const splashChance = 0.010 + 0.028 * this.rainIntensity;
+      const splashHalfX = vol.spanX * 0.38;
+      const splashHalfZ = vol.spanZ * 0.38;
+
+      const outerMinX = vol.centerX - vol.spanX * 0.5;
+      const outerMaxX = vol.centerX + vol.spanX * 0.5;
+      const outerMinZ = vol.centerZ - vol.spanZ * 0.5;
+      const outerMaxZ = vol.centerZ + vol.spanZ * 0.5;
+      const nearMinX = vol.nearCenterX - vol.nearSpanX * 0.5;
+      const nearMaxX = vol.nearCenterX + vol.nearSpanX * 0.5;
+      const nearMinZ = vol.nearCenterZ - vol.nearSpanZ * 0.5;
+      const nearMaxZ = vol.nearCenterZ + vol.nearSpanZ * 0.5;
+      const outerCeiling = vol.ceilingHeight;
+      const nearCeiling = vol.ceilingHeight * 0.82;
 
       for (let i = 0; i < this.activeRainCount; i++) {
         const hi = i * 4;
+        const isNear = i % 3 === 0;
+        const cx = isNear ? vol.nearCenterX : vol.centerX;
+        const cz = isNear ? vol.nearCenterZ : vol.centerZ;
+        const sx = isNear ? vol.nearSpanX : vol.spanX;
+        const sz = isNear ? vol.nearSpanZ : vol.spanZ;
+        const minX = isNear ? nearMinX : outerMinX;
+        const maxX = isNear ? nearMaxX : outerMaxX;
+        const minZ = isNear ? nearMinZ : outerMinZ;
+        const maxZ = isNear ? nearMaxZ : outerMaxZ;
+        const ceiling = isNear ? nearCeiling : outerCeiling;
+
         let x = this.rainHeads[hi + 0];
         let y = this.rainHeads[hi + 1];
         let z = this.rainHeads[hi + 2];
@@ -960,28 +1379,47 @@ export class StorybookParticleSystem {
         y -= fallSpeed * safeDt;
         z += slantZ * safeDt;
 
-        if (x > 30) x -= 60;
-        if (x < -30) x += 60;
-        if (z > 26) z -= 52;
-        if (z < -26) z += 52;
+        let wrapped = false;
+        if (x > maxX || x < minX) {
+          x = wrapCoordinateAroundCenter(x, cx, sx);
+          wrapped = true;
+        }
+        if (z > maxZ || z < minZ) {
+          z = wrapCoordinateAroundCenter(z, cz, sz);
+          wrapped = true;
+        }
+        if (wrapped) {
+          this.rainGroundY[i] = groundHeightAt(x, z);
+        }
 
-        if (y < 16.5) {
-          const gy = groundHeightAt(x, z);
-          if (y < gy + 0.05) {
-            // Occasional soft raindrop splash on the sunlit foreground clearing
-            if (z > 6 && z < 17 && Math.abs(x) < 13 && this.rand() < splashChance) {
-              this.emitImpactBurst(x, gy + 0.04, z, 2, 0.9, 0xe4f1f3);
+        let cachedGy = this.rainGroundY[i];
+        if (y < cachedGy + 0.12) {
+          cachedGy = groundHeightAt(x, z);
+          this.rainGroundY[i] = cachedGy;
+          if (y < cachedGy + 0.05) {
+            // Occasional soft raindrop splash across the visible meadow & clearing
+            if (
+              Math.abs(x - vol.centerX) < splashHalfX &&
+              Math.abs(z - vol.centerZ) < splashHalfZ &&
+              this.rand() < splashChance
+            ) {
+              this.emitImpactBurst(x, cachedGy + 0.04, z, 2, 0.9, 0xe4f1f3);
             }
-            x = (this.rand() - 0.5) * 58;
-            z = -26 + this.rand() * 52;
-            y = groundHeightAt(x, z) + 18 + this.rand() * 9;
+            x = cx + (this.rand() - 0.5) * sx;
+            z = cz + (this.rand() - 0.5) * sz;
+            const newGy = groundHeightAt(x, z);
+            this.rainGroundY[i] = newGy;
+            y = newGy + ceiling * (0.76 + this.rand() * 0.30);
           }
+        } else if (y > cachedGy + ceiling * 1.18) {
+          y = cachedGy + 0.6 + this.rand() * ceiling;
         }
 
         this.rainHeads[hi + 0] = x;
         this.rainHeads[hi + 1] = y;
         this.rainHeads[hi + 2] = z;
 
+        const streakLen = isNear ? nearStreakLen : baseStreakLen;
         const pi = i * 6;
         this.rainPositions[pi + 0] = x;
         this.rainPositions[pi + 1] = y;
@@ -993,13 +1431,35 @@ export class StorybookParticleSystem {
       this.rainLines.geometry.attributes.position.needsUpdate = true;
     }
 
-    // 1c. Update Fluttering Snowflakes
+    // 1c. Update Fluttering Snowflakes across full camera-anchored volume
     if (this.snowPoints.visible) {
       const posArr = this.snowPositions;
       const snowSpeedScale = 0.74 + 0.30 * this.snowIntensity;
+      const outerMinX = vol.centerX - vol.spanX * 0.5;
+      const outerMaxX = vol.centerX + vol.spanX * 0.5;
+      const outerMinZ = vol.centerZ - vol.spanZ * 0.5;
+      const outerMaxZ = vol.centerZ + vol.spanZ * 0.5;
+      const nearMinX = vol.nearCenterX - vol.nearSpanX * 0.5;
+      const nearMaxX = vol.nearCenterX + vol.nearSpanX * 0.5;
+      const nearMinZ = vol.nearCenterZ - vol.nearSpanZ * 0.5;
+      const nearMaxZ = vol.nearCenterZ + vol.nearSpanZ * 0.5;
+      const outerCeiling = vol.ceilingHeight * 0.92;
+      const nearCeiling = vol.ceilingHeight * 0.80;
+
       for (let i = 0; i < this.activeSnowCount; i++) {
         const idx = i * 3;
         const seed = this.snowSeeds[i];
+        const isNear = i % 3 === 0;
+        const cx = isNear ? vol.nearCenterX : vol.centerX;
+        const cz = isNear ? vol.nearCenterZ : vol.centerZ;
+        const sx = isNear ? vol.nearSpanX : vol.spanX;
+        const sz = isNear ? vol.nearSpanZ : vol.spanZ;
+        const minX = isNear ? nearMinX : outerMinX;
+        const maxX = isNear ? nearMaxX : outerMaxX;
+        const minZ = isNear ? nearMinZ : outerMinZ;
+        const maxZ = isNear ? nearMaxZ : outerMaxZ;
+        const ceiling = isNear ? nearCeiling : outerCeiling;
+
         let x = posArr[idx];
         let y = posArr[idx + 1];
         let z = posArr[idx + 2];
@@ -1021,18 +1481,32 @@ export class StorybookParticleSystem {
         z += (wz * 0.75 + flutterZ) * safeDt;
         y += (-fallSpeed + wy * 0.45) * safeDt;
 
-        if (x > 31) x = -31;
-        if (x < -31) x = 31;
-        if (z > 24) z = -30;
-        if (z < -30) z = 24;
+        let wrapped = false;
+        if (x > maxX || x < minX) {
+          x = wrapCoordinateAroundCenter(x, cx, sx);
+          wrapped = true;
+        }
+        if (z > maxZ || z < minZ) {
+          z = wrapCoordinateAroundCenter(z, cz, sz);
+          wrapped = true;
+        }
+        if (wrapped) {
+          this.snowGroundY[i] = groundHeightAt(x, z);
+        }
 
-        if (y < 16.5) {
-          const gy = groundHeightAt(x, z);
-          if (y < gy + 0.08) {
-            x = (this.rand() - 0.5) * 60;
-            z = -30 + this.rand() * 54;
-            y = groundHeightAt(x, z) + 15 + this.rand() * 7;
+        let cachedGy = this.snowGroundY[i];
+        if (y < cachedGy + 0.14) {
+          cachedGy = groundHeightAt(x, z);
+          this.snowGroundY[i] = cachedGy;
+          if (y < cachedGy + 0.08) {
+            x = cx + (this.rand() - 0.5) * sx;
+            z = cz + (this.rand() - 0.5) * sz;
+            const newGy = groundHeightAt(x, z);
+            this.snowGroundY[i] = newGy;
+            y = newGy + ceiling * (0.74 + this.rand() * 0.30);
           }
+        } else if (y > cachedGy + ceiling * 1.18) {
+          y = cachedGy + 0.5 + this.rand() * ceiling;
         }
 
         posArr[idx] = x;
@@ -1046,6 +1520,9 @@ export class StorybookParticleSystem {
     if (this.mistPoints.visible) {
       const posArr = this.mistPositions;
       const driftSpeed = this.weather === 'fog' ? 0.55 + windStrength * 0.85 : 0.9 + windStrength * 1.2;
+      const mistSpanX = Math.max(76, vol.spanX * 1.08);
+      const mistSpanZ = Math.max(66, vol.spanZ * 1.08);
+      const mistHeightScale = 1 + (vol.viewScale - 1) * 0.45;
       for (let i = 0; i < MIST_PLUME_COUNT; i++) {
         const idx = i * 3;
         const seed = this.mistSeeds[i];
@@ -1056,14 +1533,13 @@ export class StorybookParticleSystem {
         x += (windDir.x * driftSpeed + Math.sin(elapsed * 0.25 + seed) * 0.18) * safeDt;
         z += (windDir.z * driftSpeed + Math.cos(elapsed * 0.22 + seed) * 0.14) * safeDt;
 
-        if (x > 38) x = -38;
-        if (x < -38) x = 38;
-        if (z > 22) z = -48;
-        if (z < -50) z = 20;
+        x = wrapCoordinateAroundCenter(x, vol.centerX, mistSpanX);
+        z = wrapCoordinateAroundCenter(z, vol.centerZ, mistSpanZ);
 
         if (this.weather === 'fog') {
           const gy = groundHeightAt(x, z);
-          const targetY = gy + 0.9 + (seed % 5.6) + Math.sin(elapsed * 0.4 + seed) * 0.35;
+          const targetY =
+            gy + 0.9 + (seed % (5.6 * mistHeightScale)) + Math.sin(elapsed * 0.4 + seed) * 0.35;
           y += (targetY - y) * Math.min(1, safeDt * 1.8);
         }
 

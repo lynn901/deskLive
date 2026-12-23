@@ -159,7 +159,10 @@ import {
   type HorizonAtmosphereUniforms,
   type LoneTreeRig,
 } from './storybookModels';
-import { StorybookParticleSystem } from './particleSystem';
+import {
+  computeWeatherVolumeFromCamera,
+  StorybookParticleSystem,
+} from './particleSystem';
 import type { DeciduousCanopyEmitter } from './fallenLeafLogic';
 import { WoodlandAudio } from './woodlandAudio';
 import { StorybookFox } from './foxActor';
@@ -7093,6 +7096,15 @@ export class StorybookWorld {
       this.controls.update();
       this.syncFullSpanCamera();
       this.syncParallelPeerCameras();
+      if (this.particles) {
+        this.particles.setWeatherVolume(
+          computeWeatherVolumeFromCamera(
+            this.camera,
+            this.controls.target,
+            groundHeightAt(this.controls.target.x, this.controls.target.z),
+          ),
+        );
+      }
       this.applyAtmosphere();
       this.recomputeWorldFootprintsAndTreeAvoidance(true);
     } else {
@@ -8861,25 +8873,6 @@ export class StorybookWorld {
       this.hedgehogs[i].update(hState, hPose, hGroundY, hGroundNormal, animalActorDt);
     }
 
-    // Update Particles (including valley-wide deciduous leaf shedding, wind physics & gradual withering)
-    this.particles.update(
-      safeDt,
-      this.elapsed,
-      this.windStrength,
-      this.gusts,
-      this.windDirectionDeg,
-      {
-        gravityMode: this.gravityMode,
-        pondSurfaceY,
-        pondIceCoverage: this.currentPondIceCoverage,
-        snowDepth: this.snowDepth,
-        timeSpeed: this.timeSpeed,
-        warmth: liveEnv.warmth,
-        autumnLeafDropRate: liveEnv.autumnLeafDropRate,
-        emitters: this.deciduousCanopyEmitters,
-      },
-    );
-
     // Smoothly track the active woodland animal camera preset (terrain-safe across valley hills)
     const cameraDt = this.isSoftwareGl ? Math.min(safeEnvDt, 0.9) : Math.min(safeEnvDt, 0.25);
     if (this.animalFollowTarget === 'fox') {
@@ -9063,6 +9056,31 @@ export class StorybookWorld {
         this.camera.position.set(clamped.camX, clamped.camY, clamped.camZ);
       }
     }
+
+    // Update Particles AFTER final camera settle so rain/snow/mist/pollen/fireflies seamlessly span 100% of the active viewport
+    const activeWeatherVolume = computeWeatherVolumeFromCamera(
+      this.camera,
+      this.controls.target,
+      groundHeightAt(this.controls.target.x, this.controls.target.z),
+    );
+    this.particles.update(
+      safeDt,
+      this.elapsed,
+      this.windStrength,
+      this.gusts,
+      this.windDirectionDeg,
+      {
+        gravityMode: this.gravityMode,
+        pondSurfaceY,
+        pondIceCoverage: this.currentPondIceCoverage,
+        snowDepth: this.snowDepth,
+        timeSpeed: this.timeSpeed,
+        warmth: liveEnv.warmth,
+        autumnLeafDropRate: liveEnv.autumnLeafDropRate,
+        emitters: this.deciduousCanopyEmitters,
+      },
+      activeWeatherVolume,
+    );
 
     // Recenter directional shadow frustum when exploring distant regions of the 4x-enlarged forest (0 extra GPU memory)
     if (this.sunLight.castShadow) {

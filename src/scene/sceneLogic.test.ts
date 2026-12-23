@@ -45,6 +45,11 @@ import {
 } from './worldScaleLogic';
 import * as THREE from 'three';
 import {
+  computeWeatherVolumeFromCamera,
+  remapWrappedCoordinate,
+  wrapCoordinateAroundCenter,
+} from './particleSystem';
+import {
   buildShelterBackObstacles,
   computeValleyAnimalShelters,
   createDeerWoodlandBedGroup,
@@ -5418,6 +5423,90 @@ test('power profiles (balanced, eco, ultraEco) monotonically reduce render load 
   assert.equal(sUltra.powerProfile, 'ultraEco');
   const sFallback = sanitizeDesktopSettings({ powerProfile: 'invalid' as unknown as 'balanced' });
   assert.equal(sFallback.powerProfile, 'balanced');
+});
+
+test('camera-anchored weather volume spans full viewport across 4x zoom, 15-deg pitch, parallel displays, and setViewOffset', () => {
+  // 1. Standard 1x zoom vs 4x zoom: volume must expand far beyond legacy 60x52 box
+  const cam1x = new THREE.PerspectiveCamera(42, 16 / 9, 0.2, 600);
+  const pose1x = computeTopDownCameraPose(42, 0, 1.0, 'plains');
+  cam1x.position.set(...pose1x.position);
+  cam1x.lookAt(...pose1x.target);
+  cam1x.updateProjectionMatrix();
+  cam1x.updateMatrixWorld(true);
+  const vol1x = computeWeatherVolumeFromCamera(
+    cam1x,
+    { x: pose1x.target[0], y: pose1x.target[1], z: pose1x.target[2] },
+    4,
+  );
+
+  const cam4x = new THREE.PerspectiveCamera(42, 16 / 9, 0.2, 800);
+  const pose4x = computeTopDownCameraPose(32, 86, 4.0, 'plains');
+  cam4x.position.set(...pose4x.position);
+  cam4x.lookAt(...pose4x.target);
+  cam4x.updateProjectionMatrix();
+  cam4x.updateMatrixWorld(true);
+  const vol4x = computeWeatherVolumeFromCamera(
+    cam4x,
+    { x: pose4x.target[0], y: pose4x.target[1], z: pose4x.target[2] },
+    4,
+  );
+
+  assert.ok(vol4x.spanX > 160 && vol4x.spanZ > 160, `4x zoom rain volume must span globally, got ${vol4x.spanX}x${vol4x.spanZ}`);
+  assert.ok(vol4x.spanX > vol1x.spanX * 1.8 && vol4x.spanZ > vol1x.spanZ * 1.8);
+  assert.ok(vol4x.ceilingHeight > vol1x.ceilingHeight * 1.6);
+  assert.ok(vol4x.viewScale > 2.5);
+
+  // 2. Parallel secondary display shifted far from origin (x = 120, z = -40): volume must follow secondary viewpoint
+  const camSecondary = new THREE.PerspectiveCamera(42, 16 / 10, 0.2, 800);
+  const secTarget = { x: 120, y: 4, z: -40 };
+  camSecondary.position.set(120 + 90, 62, -40 + 6);
+  camSecondary.lookAt(secTarget.x, secTarget.y, secTarget.z);
+  camSecondary.updateProjectionMatrix();
+  camSecondary.updateMatrixWorld(true);
+  const volSec = computeWeatherVolumeFromCamera(camSecondary, secTarget, 4);
+  assert.ok(volSec.minX < secTarget.x && volSec.maxX > secTarget.x + 40, 'secondary display volume must enclose secondary X focus and foreground');
+  assert.ok(volSec.minZ < secTarget.z && volSec.maxZ > secTarget.z, 'secondary display volume must enclose secondary Z focus');
+  assert.ok(Math.abs(volSec.centerX - secTarget.x) < volSec.spanX * 0.45);
+  assert.ok(volSec.centerX > 60 && volSec.maxX > 160, `secondary rain volume should center on secondary display well past legacy origin box (centerX=${volSec.centerX}, maxX=${volSec.maxX})`);
+
+  // 3. Extreme low 15-degree pitch (top rays point into sky): finite, valid, wide volume
+  const camLow = new THREE.PerspectiveCamera(44, 16 / 9, 0.2, 900);
+  const poseLow = computeTopDownCameraPose(15, 0, 3.5, 'valley');
+  camLow.position.set(...poseLow.position);
+  camLow.lookAt(...poseLow.target);
+  camLow.updateProjectionMatrix();
+  camLow.updateMatrixWorld(true);
+  const volLow = computeWeatherVolumeFromCamera(
+    camLow,
+    { x: poseLow.target[0], y: poseLow.target[1], z: poseLow.target[2] },
+    4,
+  );
+  for (const v of [volLow.centerX, volLow.centerZ, volLow.spanX, volLow.spanZ, volLow.ceilingHeight, volLow.viewScale]) {
+    assert.ok(Number.isFinite(v), `low-pitch volume metric must be finite, got ${v}`);
+  }
+  assert.ok(volLow.spanX >= 150 && volLow.spanZ >= 150);
+
+  // 4. Single panoramic mode setViewOffset: left vs right display slices get distinct shifted centers
+  const camLeft = new THREE.PerspectiveCamera(42, 16 / 9, 0.2, 800);
+  camLeft.position.set(0, 58, 92);
+  camLeft.lookAt(0, 4, 0);
+  camLeft.setViewOffset(3840, 1080, 0, 0, 1920, 1080);
+  camLeft.updateMatrixWorld(true);
+  const volLeft = computeWeatherVolumeFromCamera(camLeft, { x: 0, y: 4, z: 0 }, 4);
+
+  const camRight = new THREE.PerspectiveCamera(42, 16 / 9, 0.2, 800);
+  camRight.position.set(0, 58, 92);
+  camRight.lookAt(0, 4, 0);
+  camRight.setViewOffset(3840, 1080, 1920, 0, 1920, 1080);
+  camRight.updateMatrixWorld(true);
+  const volRight = computeWeatherVolumeFromCamera(camRight, { x: 0, y: 4, z: 0 }, 4);
+  assert.ok(volLeft.centerX < volRight.centerX - 30, `setViewOffset left/right centers must diverge: ${volLeft.centerX} vs ${volRight.centerX}`);
+
+  // 5. Coordinate wrapping & zoom-stretch remapping preserve even coverage
+  const wrapped = wrapCoordinateAroundCenter(185, 100, 60);
+  assert.ok(wrapped >= 70 && wrapped < 130);
+  const remapped = remapWrappedCoordinate(20, 0, 60, 120, 240);
+  assert.ok(Math.abs(remapped - 200) < 1e-6, `expected 200 after 4x stretch + recenter, got ${remapped}`);
 });
 
 
